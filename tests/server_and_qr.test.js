@@ -1,0 +1,281 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createAppServer } from '../server/index.js';
+import { generateQrMatrix, renderQrSvg } from '../public/js/qrcode.js';
+import { normalizeGeminiModel, DEFAULT_GEMINI_MODEL } from '../public/js/geminiClient.js';
+
+function waitForWsEvent(ws, predicate, timeoutMs = 3000) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      ws.removeEventListener('message', handler);
+      reject(new Error('Timed out waiting for WS event'));
+    }, timeoutMs);
+
+    function handler(evt) {
+      const data = JSON.parse(evt.data);
+      if (predicate(data)) {
+        clearTimeout(timer);
+        ws.removeEventListener('message', handler);
+        resolve(data);
+      }
+    }
+    ws.addEventListener('message', handler);
+  });
+}
+
+test('Gemini model normalizer migrates deprecated Dec 2026 2.5 models to 3.5 Flash-Lite and 4 Hydrogen', () => {
+  assert.equal(DEFAULT_GEMINI_MODEL, 'gemini-3.5-flash-lite');
+  assert.equal(normalizeGeminiModel('gemini-2.5-flash'), 'gemini-3.5-flash-lite');
+  assert.equal(normalizeGeminiModel('gemini-2.5-pro'), 'gemini-4-hydrogen');
+  assert.equal(normalizeGeminiModel('gemini-4-hydrogen'), 'gemini-4-hydrogen');
+});
+
+test('QR code generator produces valid finder patterns and SVG for pairing URLs', () => {
+  const shortUrl = 'http://localhost:3210/?room=842915&view=companion';
+  const qr1 = generateQrMatrix(shortUrl);
+  assert.ok(qr1.version >= 3 && qr1.version <= 6);
+  assert.equal(qr1.size, qr1.version * 4 + 17);
+  // Top-left finder corner (0,0) and center (3,3) must be dark (1)
+  assert.equal(qr1.modules[0][0], 1);
+  assert.equal(qr1.modules[3][3], 1);
+  // Dark module at (size - 8, 8) must be 1
+  assert.equal(qr1.modules[qr1.size - 8][8], 1);
+
+  const svg = renderQrSvg('https://medlecture-copilot-prod.example.org/?room=938472&view=companion');
+  assert.ok(svg.startsWith('<svg'));
+  assert.ok(svg.includes('<path d="M'));
+});
+
+test('Dual-device WebSocket room sync, Safari range audio streaming, and AI worker delegation', async () => {
+  const { server, wsHub } = createAppServer();
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  const baseHttp = `http://127.0.0.1:${port}`;
+  const baseWs = `ws://127.0.0.1:${port}/ws`;
+
+  const laptopWs = new WebSocket(baseWs);
+  await new Promise((resolve) => laptopWs.addEventListener('open', resolve, { once: true }));
+
+  const laptopStatePromise = waitForWsEvent(laptopWs, (m) => m.type === 'SESSION_STATE');
+  laptopWs.send(
+    JSON.stringify({
+      type: 'JOIN_ROOM',
+      roomCode: '765432',
+      deviceLabel: 'MacBook 筆記台',
+      deviceRole: 'desktop',
+      hasApiKey: true
+    })
+  );
+  const laptopInit = await laptopStatePromise;
+  assert.equal(laptopInit.session.roomCode, '765432');
+
+  // Connect Companion Phone to same room
+  const phoneWs = new WebSocket(baseWs);
+  await new Promise((resolve) => phoneWs.addEventListener('open', resolve, { once: true }));
+
+  const twoPeersPromise = waitForWsEvent(
+    laptopWs,
+    (m) => m.type === 'PEERS_UPDATE' && m.peers.length === 2
+  );
+  phoneWs.send(
+    JSON.stringify({
+      type: 'JOIN_ROOM',
+      roomCode: '765-432',
+      deviceLabel: 'iPhone 隨身拍',
+      deviceRole: 'companion',
+      hasApiKey: false
+    })
+  );
+  const peersMsg = await twoPeersPromise;
+  assert.equal(peersMsg.peers.length, 2);
+
+  // Laptop pins a note -> Phone receives NOTE_UPSERT immediately
+  const phoneNotePromise = waitForWsEvent(phoneWs, (m) => m.type === 'NOTE_UPSERT');
+  laptopWs.send(
+    JSON.stringify({
+      type: 'NOTE_UPSERT',
+      note: {
+        id: 'note_test_1',
+        timestampMs: 14200,
+        text: '確認亞洲族群 HR 數據',
+        tag: 'pearl'
+      }
+    })
+  );
+  const syncedNote = await phoneNotePromise;
+  assert.equal(syncedNote.note.text, '確認亞洲族群 HR 數據');
+
+  // Phone uploads WAV chunk with delegateToPeerAi -> Laptop gets DELEGATE_AUDIO_AI + Range HTTP 206 works
+  const dummyWav = Buffer.alloc(64, 0x52).toString('base64');
+  const delegateAudioPromise = waitForWsEvent(laptopWs, (m) => m.type === 'DELEGATE_AUDIO_AI');
+
+  const audioPostRes = await fetch(`${baseHttp}/api/sessions/765432/audio`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      segmentId: 'seg_test_wav',
+      startTimeMs: 5000,
+      endTimeMs: 12000,
+      base64Audio: dummyWav,
+      englishDraft: 'pembrolizumab improved OS',
+      needsAi: true,
+      delegateToPeerAi: true,
+      deviceLabel: 'iPhone 隨身拍'
+    })
+  });
+  const audioPostJson = await audioPostRes.json();
+  assert.equal(audioPostJson.delegated, true);
+
+  const delegatedEvent = await delegateAudioPromise;
+  assert.equal(delegatedEvent.segmentId, 'seg_test_wav');
+
+  // Verify HTTP 206 Partial Content for iOS/macOS Safari audio playback
+  const rangeRes = await fetch(`${baseHttp}${audioPostJson.audioUrl}`, {
+    headers: { Range: 'bytes=0-15' }
+  });
+  assert.equal(rangeRes.status, 206);
+  const buf = await rangeRes.arrayBuffer();
+  assert.equal(buf.byteLength, 16);
+
+  // Phone uploads Slide with delegateToPeerAi -> Laptop receives DELEGATE_SLIDE_AI
+  const delegateSlidePromise = waitForWsEvent(laptopWs, (m) => m.type === 'DELEGATE_SLIDE_AI');
+  const dummyJpg = Buffer.from('ffd8ffe000104a464946', 'hex').toString('base64');
+  const slideRes = await fetch(`${baseHttp}/api/sessions/765432/slides`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      slideId: 'slide_test_1',
+      timestampMs: 18000,
+      base64Image: dummyJpg,
+      mimeType: 'image/jpeg',
+      needsAi: true,
+      delegateToPeerAi: true,
+      deviceLabel: 'iPhone 隨身拍'
+    })
+  });
+  const slideJson = await slideRes.json();
+  assert.equal(slideJson.delegated, true);
+  const delegatedSlide = await delegateSlidePromise;
+  assert.equal(delegatedSlide.slideId, 'slide_test_1');
+
+  laptopWs.close();
+  phoneWs.close();
+  wsHub.closeAll();
+  await new Promise((resolve) => server.close(resolve));
+});
+
+test('Session management API supports renaming and deleting saved sessions', async () => {
+  const { server, wsHub } = createAppServer();
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  const baseHttp = `http://127.0.0.1:${port}`;
+
+  const createRes = await fetch(`${baseHttp}/api/sessions`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ title: '腎臟科年會測試場次' })
+  });
+  assert.equal(createRes.status, 201);
+  const { session } = await createRes.json();
+
+  const patchRes = await fetch(`${baseHttp}/api/sessions/${session.roomCode}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ title: '2026 腎臟內科更新專題' })
+  });
+  assert.equal(patchRes.status, 200);
+  const patched = await patchRes.json();
+  assert.equal(patched.session.title, '2026 腎臟內科更新專題');
+
+  const delRes = await fetch(`${baseHttp}/api/sessions/${session.roomCode}`, {
+    method: 'DELETE'
+  });
+  assert.equal(delRes.status, 200);
+  const delJson = await delRes.json();
+  assert.equal(delJson.deleted, true);
+
+  const listRes = await fetch(`${baseHttp}/api/sessions`);
+  const listJson = await listRes.json();
+  assert.equal(
+    listJson.sessions.some((s) => s.roomCode === session.roomCode),
+    false
+  );
+
+  wsHub.closeAll();
+  await new Promise((resolve) => server.close(resolve));
+});
+
+test('Merged session audio export combines recorded WAV segments into a playable WAV file', async () => {
+  const { server, wsHub } = createAppServer();
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  const baseHttp = `http://127.0.0.1:${port}`;
+
+  const createRes = await fetch(`${baseHttp}/api/sessions`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ title: '腎臟科錄音匯出測試' })
+  });
+  const { session } = await createRes.json();
+
+  function makeValidWavBase64(pcmBytes) {
+    const header = Buffer.alloc(44);
+    header.write('RIFF', 0, 'ascii');
+    header.writeUInt32LE(36 + pcmBytes, 4);
+    header.write('WAVE', 8, 'ascii');
+    header.write('fmt ', 12, 'ascii');
+    header.writeUInt32LE(16, 16);
+    header.writeUInt16LE(1, 20);
+    header.writeUInt16LE(1, 22);
+    header.writeUInt32LE(16000, 24);
+    header.writeUInt32LE(32000, 28);
+    header.writeUInt16LE(2, 32);
+    header.writeUInt16LE(16, 34);
+    header.write('data', 36, 'ascii');
+    header.writeUInt32LE(pcmBytes, 40);
+    return Buffer.concat([header, Buffer.alloc(pcmBytes, 0x11)]).toString('base64');
+  }
+
+  for (const [id, start, end] of [
+    ['seg_exp_1', 0, 2000],
+    ['seg_exp_2', 3000, 5000]
+  ]) {
+    const upRes = await fetch(`${baseHttp}/api/sessions/${session.roomCode}/audio`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        segmentId: id,
+        startTimeMs: start,
+        endTimeMs: end,
+        base64Audio: makeValidWavBase64(320),
+        englishDraft: 'test segment'
+      })
+    });
+    assert.equal(upRes.status, 200);
+  }
+
+  const wavRes = await fetch(`${baseHttp}/api/sessions/${session.roomCode}/audio-export?format=wav`);
+  assert.equal(wavRes.status, 200);
+  assert.equal(wavRes.headers.get('content-type'), 'audio/wav');
+  const wavBuf = Buffer.from(await wavRes.arrayBuffer());
+  assert.equal(wavBuf.toString('ascii', 0, 4), 'RIFF');
+  assert.equal(wavBuf.toString('ascii', 8, 12), 'WAVE');
+  assert.equal(wavBuf.length, 44 + 320 + 6400 + 320);
+
+  const mp4Res = await fetch(`${baseHttp}/api/sessions/${session.roomCode}/audio-export`);
+  if (mp4Res.status === 200) {
+    assert.equal(mp4Res.headers.get('content-type'), 'audio/mp4');
+    const mp4Buf = Buffer.from(await mp4Res.arrayBuffer());
+    assert.equal(mp4Buf.toString('ascii', 4, 8), 'ftyp');
+    assert.ok(mp4Buf.length > 100);
+  } else {
+    // Offline test environment without ffmpeg binary returns graceful 503
+    assert.equal(mp4Res.status, 503);
+  }
+
+  // Cleanup test session
+  await fetch(`${baseHttp}/api/sessions/${session.roomCode}`, { method: 'DELETE' });
+
+  wsHub.closeAll();
+  await new Promise((resolve) => server.close(resolve));
+});

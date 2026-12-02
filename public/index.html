@@ -1,0 +1,557 @@
+<!DOCTYPE html>
+<html lang="zh-Hant" data-theme="light" data-view="desktop">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#1C5947" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+  <meta name="apple-mobile-web-app-title" content="MedLecture" />
+  <title>MedLecture Copilot — 醫學會英文演講同步轉寫、台灣醫學繁中翻譯與雙機協同筆記</title>
+  <meta
+    name="description"
+    content="專為台灣醫師與醫學研究人員設計的醫學會同步轉寫翻譯與雙機協同筆記系統：採用 Google Gemini 多模態音訊與投影片解析，自動保留臨床試驗與藥名縮寫、支援點擊時間軸回放原音與一鍵匯出晨會報告。"
+  />
+  <link rel="icon" type="image/svg+xml" href="/icon.svg" />
+  <link rel="apple-touch-icon" href="/icon.svg" />
+  <link rel="manifest" href="/manifest.json" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link
+    href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@500;600;700&family=Noto+Sans+TC:wght@400;500;600;700&family=Noto+Serif+TC:wght@600;700&family=Source+Serif+4:opsz,wght@8..60,600;8..60,700&display=swap"
+    rel="stylesheet"
+  />
+  <link rel="stylesheet" href="/styles/index.css" />
+</head>
+<body>
+  <div class="app-shell" id="appShell">
+    <!-- Top Editorial Masthead Bar -->
+    <header class="topbar">
+      <div class="brand-cluster">
+        <img src="/icon.svg" alt="MedLecture Copilot 圖示" class="brand-mark" />
+        <div class="lecture-heading-wrap">
+          <div class="app-title-row">
+            <h1 class="app-title">MedLecture Copilot</h1>
+            <span class="app-journal-tag">· 臨床演講雙語共筆紀要</span>
+          </div>
+          <input
+            id="lectureTitleInput"
+            type="text"
+            class="lecture-title-input"
+            value="未命名醫學演講場次"
+            aria-label="演講場次標題"
+            title="點擊直接編輯本場醫學演講標題"
+          />
+        </div>
+      </div>
+
+      <!-- Recording & Timer Controls -->
+      <div class="audio-control-cluster">
+        <div class="clock-pill" id="clockPill" title="演講累計時間軸與麥克風音量">
+          <span class="rec-dot" id="recDot"></span>
+          <span id="lectureClockText">00:00</span>
+          <div class="level-meter" aria-hidden="true">
+            <div class="level-meter-fill" id="levelMeterFill"></div>
+          </div>
+        </div>
+
+        <select
+          id="sourceLangSelect"
+          class="note-tag-select"
+          aria-label="演講語言模式"
+          title="支援外賓英文演講、台灣講者中文（中英夾雜）演講，或同場自動雙向切換"
+        >
+          <option value="auto">自動雙向（中 / 英）</option>
+          <option value="en">外賓英聽 → 繁中</option>
+          <option value="zh">華語演講 → 繁中+英譯</option>
+        </select>
+
+        <button id="btnRecordMic" type="button" class="btn btn-primary">
+          <i data-icon="mic"></i>
+          <span>開始現場收音</span>
+        </button>
+        <button id="btnRecordTab" type="button" class="btn" title="擷取線上 Webinar、Zoom 或 YouTube 醫學演講分頁純淨音訊">
+          <i data-icon="monitor"></i>
+          <span>擷取分頁音訊</span>
+        </button>
+        <button id="btnFlushChunk" type="button" class="btn btn-subtle" hidden title="不等講者停頓，立即將目前這句送交 Gemini 轉寫翻譯">
+          <i data-icon="scissors"></i>
+          <span>立即切段</span>
+        </button>
+        <button id="btnRunDemo" type="button" class="btn btn-subtle" title="播放模擬臨床試驗演講，立即體驗雙機同步、原音回放與投影片解析">
+          <i data-icon="play"></i>
+          <span>實況演練</span>
+        </button>
+      </div>
+
+      <!-- Mode, Sync & Settings Actions -->
+      <div class="action-cluster">
+        <div class="mode-segmented" role="group" aria-label="檢視模式切換">
+          <button id="btnViewDesktop" type="button" class="active">
+            <i data-icon="laptop" class="icon-sm"></i>
+            <span>筆記台</span>
+          </button>
+          <button id="btnViewCompanion" type="button">
+            <i data-icon="phone" class="icon-sm"></i>
+            <span>隨身拍</span>
+          </button>
+        </div>
+
+        <button id="btnOpenSyncModal" type="button" class="btn sync-badge" title="手機掃碼雙機即時同步">
+          <span class="sync-dot" id="syncStatusDot"></span>
+          <span id="syncBtnLabel">雙機同步 (1)</span>
+        </button>
+
+        <button id="btnToggleMobileRail" type="button" class="btn btn-subtle" title="詞庫、AI 總結與場次面板" hidden>
+          <i data-icon="panel"></i>
+          <span>詞庫 / 場次</span>
+        </button>
+
+        <button id="btnToggleTheme" type="button" class="btn btn-subtle btn-icon-only" title="切換亮色期刊模式 / 暗色禮堂護眼模式" aria-label="切換深淺色主題">
+          <i data-icon="moon"></i>
+        </button>
+
+        <button id="btnOpenSettings" type="button" class="btn" title="設定 Google Gemini API Key">
+          <i data-icon="key"></i>
+          <span id="apiKeyStatusBadge">設定金鑰</span>
+        </button>
+      </div>
+    </header>
+
+    <!-- Desktop / Tablet Two-Column Workspace -->
+    <main class="workspace-grid" id="desktopWorkspace">
+      <!-- Left Column: Live Bilingual Timeline + Sticky Quick-Note Dock -->
+      <section class="timeline-column" aria-label="雙語演講時間軸與筆記流">
+        <div class="timeline-toolbar">
+          <div class="filter-pills" role="tablist" aria-label="時間軸篩選">
+            <button id="filterAll" type="button" class="filter-pill active" data-filter="all">
+              <span>全部紀錄</span>
+            </button>
+            <button id="filterStarred" type="button" class="filter-pill" data-filter="starred">
+              <i data-icon="star" class="icon-sm"></i>
+              <span>重點標記</span>
+            </button>
+            <button id="filterQuestion" type="button" class="filter-pill" data-filter="question">
+              <i data-icon="question" class="icon-sm"></i>
+              <span>待查證</span>
+            </button>
+            <button id="filterSlides" type="button" class="filter-pill" data-filter="slides">
+              <i data-icon="camera" class="icon-sm"></i>
+              <span>投影片</span>
+            </button>
+            <button id="filterNotes" type="button" class="filter-pill" data-filter="notes">
+              <i data-icon="note" class="icon-sm"></i>
+              <span>含筆記</span>
+            </button>
+          </div>
+
+          <div class="toolbar-toggles">
+            <label class="checkbox-label" for="chkShowEnglish">
+              <input id="chkShowEnglish" type="checkbox" checked />
+              雙語對照顯示
+            </label>
+            <label class="checkbox-label" for="chkAutoScroll">
+              <input id="chkAutoScroll" type="checkbox" checked />
+              自動跟隨最新
+            </label>
+          </div>
+        </div>
+
+        <!-- Timeline Stream -->
+        <div class="timeline-stream" id="timelineStream">
+          <!-- Populated dynamically by app.js -->
+        </div>
+
+        <!-- Live Sub-Second Interim Draft Bar -->
+        <div class="live-interim-bar hidden" id="liveInterimBar">
+          <span id="liveInterimText">聆聽講者語音中...</span>
+          <span class="interim-hint">
+            停頓時自動送交 Gemini 校正翻譯
+          </span>
+        </div>
+
+        <!-- Sticky Bottom Quick-Note & Slide Capture Dock -->
+        <div class="quick-note-dock">
+          <form class="note-dock-form" id="quickNoteForm">
+            <span class="locked-time-pill" id="lockedTimeBadge" title="開始輸入文字瞬間即鎖定當時演講秒數，避免打完字對錯段落">
+              @00:00
+            </span>
+
+            <select id="noteTagSelect" class="note-tag-select" aria-label="筆記類型">
+              <option value="note">一般筆記</option>
+              <option value="pearl">臨床重點</option>
+              <option value="question">待查問題</option>
+            </select>
+
+            <input
+              id="quickNoteInput"
+              type="text"
+              class="quick-note-input"
+              placeholder="隨時輸入臨床重點按 Enter 釘選（亦可直接 Ctrl+V / ⌘+V 貼上投影片截圖）..."
+              autocomplete="off"
+            />
+
+            <button id="btnPinQuickNote" type="submit" class="btn btn-primary">
+              <i data-icon="pin" class="icon-sm"></i>
+              <span>釘選筆記</span>
+            </button>
+
+            <label for="slideFileInput" class="btn" title="拍攝或上傳大師演講投影片，自動嵌入時間軸並由 Gemini 解析圖表數據">
+              <i data-icon="camera"></i>
+              <span>拍 / 傳 Slide</span>
+            </label>
+            <input
+              id="slideFileInput"
+              type="file"
+              accept="image/*"
+              capture="environment"
+              hidden
+            />
+          </form>
+        </div>
+      </section>
+
+      <!-- Right Column: Context Vocabulary, AI Summary & Export, Session History -->
+      <aside class="side-rail" id="sideRail" aria-label="醫學詞庫預載與會後總結">
+        <div class="mobile-rail-header">
+          <span style="font-family:var(--font-serif);font-size:0.94rem;font-weight:700;color:var(--text-primary);">詞庫・總結與場次</span>
+          <button id="btnCloseMobileRail" type="button" class="btn btn-primary btn-sm">
+            <i data-icon="arrowLeft" class="icon-sm"></i>
+            <span>返回演講時間軸</span>
+          </button>
+        </div>
+        <div class="rail-tabs" role="tablist">
+          <button id="tabBtnVocab" type="button" class="rail-tab-btn active" data-tab="vocab">
+            <i data-icon="book" class="icon-sm"></i>
+            <span>詞庫預載</span>
+          </button>
+          <button id="tabBtnSummary" type="button" class="rail-tab-btn" data-tab="summary">
+            <i data-icon="sparkle" class="icon-sm"></i>
+            <span>總結 &amp; 匯出</span>
+          </button>
+          <button id="tabBtnSessions" type="button" class="rail-tab-btn" data-tab="sessions">
+            <i data-icon="layers" class="icon-sm"></i>
+            <span>場次管理</span>
+          </button>
+        </div>
+
+        <!-- Tab 1: Pre-Lecture Context & Medical Vocabulary -->
+        <div class="rail-pane active" id="railPaneVocab">
+          <div class="field-group">
+            <label class="field-label" for="speakerInput">講者姓名 / 機構 (Speaker)</label>
+            <input
+              id="speakerInput"
+              type="text"
+              class="text-input"
+              placeholder="例：Prof. Vlado Perkovic / 臺大醫院腎臟科"
+            />
+          </div>
+
+          <div class="field-group">
+            <label class="field-label" for="specialtySelect">醫學專科預設詞庫</label>
+            <select id="specialtySelect" class="select-input"></select>
+          </div>
+
+          <div class="field-group">
+            <div class="field-header-row">
+              <label class="field-label" for="abstractTextarea">演講摘要 / 議程說明 (Abstract)</label>
+              <button id="btnExtractAbstractTerms" type="button" class="btn btn-sm">
+                <i data-icon="sparkle" class="icon-sm"></i>
+                <span>Gemini 抽取詞彙</span>
+              </button>
+            </div>
+            <textarea
+              id="abstractTextarea"
+              rows="3"
+              class="textarea-input"
+              placeholder="開講前貼上議程標題或 Abstract，Gemini 將自動抽取藥名與臨床試驗代號，大幅提升聽寫準確率..."
+            ></textarea>
+          </div>
+
+          <div class="field-group">
+            <div class="field-header-row">
+              <span class="field-label">動態醫學辨識詞庫 (<span id="keywordCountLabel">0</span>)</span>
+              <span class="field-subhint">拍 Slide 自動補充</span>
+            </div>
+            <form id="addKeywordForm" style="display:flex;gap:6px;">
+              <input
+                id="newKeywordInput"
+                type="text"
+                class="text-input"
+                placeholder="新增藥名、基因或試驗名..."
+              />
+              <button id="btnAddKeyword" type="submit" class="btn btn-sm">
+                <i data-icon="plus" class="icon-sm"></i>
+                <span>新增</span>
+              </button>
+            </form>
+            <div class="keyword-cloud" id="keywordCloud"></div>
+          </div>
+        </div>
+
+        <!-- Tab 2: Post-Lecture Structured AI Summary & Export -->
+        <div class="rail-pane" id="railPaneSummary">
+          <div style="display:flex;flex-direction:column;gap:8px;">
+            <button id="btnGenerateSummary" type="button" class="btn btn-primary" style="width:100%;padding:10px 12px;">
+              <i data-icon="sparkle"></i>
+              <span>由 Gemini 產出結構化晨會總結</span>
+            </button>
+            <div class="export-grid">
+              <button id="btnExportMd" type="button" class="btn btn-sm">
+                <i data-icon="download" class="icon-sm"></i>
+                <span>Markdown</span>
+              </button>
+              <button id="btnExportWord" type="button" class="btn btn-sm">
+                <i data-icon="download" class="icon-sm"></i>
+                <span>Word (.doc)</span>
+              </button>
+              <button id="btnExportPdf" type="button" class="btn btn-sm">
+                <i data-icon="printer" class="icon-sm"></i>
+                <span>列印 / PDF</span>
+              </button>
+              <button id="btnExportAudio" type="button" class="btn btn-sm">
+                <i data-icon="headphones" class="icon-sm"></i>
+                <span>錄音檔 (.mp4)</span>
+              </button>
+            </div>
+          </div>
+
+          <div id="summaryContentBox" style="display:flex;flex-direction:column;gap:12px;">
+            <div class="summary-section">
+              <h4>尚未產出會後總結</h4>
+              <p style="margin:0;color:var(--text-secondary);">
+                演講進行中或結束後點擊上方按鈕，Gemini 將整合「雙語逐字稿 + 投影片數據 + 您的個人星號與筆記」產出 Take-Home Messages 與臨床試驗表格。即使尚未產出總結，也可隨時匯出完整雙語逐字稿與筆記。
+              </p>
+            </div>
+          </div>
+        </div>
+
+        <!-- Tab 3: Session Management -->
+        <div class="rail-pane" id="railPaneSessions">
+          <div id="cloudSyncStatusBanner" class="cloud-sync-banner">
+            <i data-icon="cloud"></i>
+            <span>檢查雲端同步狀態中...</span>
+          </div>
+          <div style="display:flex;gap:8px;">
+            <button id="btnNewSession" type="button" class="btn btn-primary" style="flex:1;">
+              <i data-icon="plus" class="icon-sm"></i>
+              <span>開啟新演講場次</span>
+            </button>
+            <button id="btnClearTimeline" type="button" class="btn btn-subtle" title="清空目前場次逐字稿與筆記">
+              清空本場
+            </button>
+          </div>
+          <div class="field-group">
+            <div class="field-header-row">
+              <span class="field-label" style="margin:0;">已儲存的演講場次</span>
+              <button id="btnPruneEmptySessions" type="button" class="btn btn-sm btn-subtle" title="一鍵刪除其他 0 段・0 圖・0 筆記的空白場次">
+                清除空白場次
+              </button>
+            </div>
+            <div id="recentSessionsList" class="peer-list"></div>
+          </div>
+        </div>
+      </aside>
+    </main>
+
+    <!-- Mobile Companion View (Thumb-Friendly Field Mode for Phone) -->
+    <section class="companion-panel" id="companionWorkspace" aria-label="手機隨身拍投影片與收音模式">
+      <div class="companion-status-card">
+        <div>
+          <div style="font-size:0.74rem;color:var(--text-muted);">雙機同步房號</div>
+          <div id="companionRoomCode" class="companion-room-code">---</div>
+        </div>
+        <div style="text-align:right;">
+          <div id="companionPeerStatus" style="font-size:0.82rem;font-weight:600;">連線中...</div>
+          <div style="font-size:0.74rem;color:var(--text-muted);">拍下的 Slide 將秒級同步至筆電</div>
+        </div>
+      </div>
+
+      <div class="companion-hero-actions">
+        <label for="companionSlideInput" class="companion-big-btn primary-snap">
+          <i data-icon="camera" class="icon-lg"></i>
+          <span>拍攝大師投影片（自動嵌入筆電時間軸）</span>
+        </label>
+        <input
+          id="companionSlideInput"
+          type="file"
+          accept="image/*"
+          capture="environment"
+          hidden
+        />
+
+        <button id="btnCompanionStar" type="button" class="companion-big-btn">
+          <i data-icon="star" class="icon-lg"></i>
+          <span>標記當下重點</span>
+        </button>
+
+        <button id="btnCompanionQuestion" type="button" class="companion-big-btn">
+          <i data-icon="question" class="icon-lg"></i>
+          <span>標記待查數據</span>
+        </button>
+      </div>
+
+      <form id="companionNoteForm" style="display:flex;gap:8px;">
+        <input
+          id="companionNoteInput"
+          type="text"
+          class="quick-note-input"
+          placeholder="隨手輸入短筆記，同步至筆電時間軸..."
+        />
+        <button id="btnCompanionSendNote" type="submit" class="btn btn-primary">
+          <i data-icon="send" class="icon-sm"></i>
+          <span>送出</span>
+        </button>
+      </form>
+
+      <div class="field-group">
+        <span class="field-label">即時同步雙語字幕流（最新段落優先）</span>
+        <div class="companion-feed" id="companionFeed"></div>
+      </div>
+    </section>
+  </div>
+
+  <!-- Modal 1: Dual-Device Sync QR & Room Pairing -->
+  <div class="modal-backdrop hidden" id="syncModalBackdrop" role="dialog" aria-modal="true" aria-labelledby="syncModalTitle">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3 id="syncModalTitle">
+          <i data-icon="radio"></i>
+          <span>手機 × 筆電雙機即時同步配對</span>
+        </h3>
+        <button id="btnCloseSyncModal" type="button" class="btn btn-sm btn-subtle">
+          <i data-icon="x" class="icon-sm"></i>
+          <span>關閉</span>
+        </button>
+      </div>
+
+      <p style="margin:0;font-size:0.86rem;color:var(--text-secondary);">
+        用手機掃描下方 QR Code（或輸入 6 碼房號），即可啟動<strong>「手機隨手拍 Slide / 靠近喇叭收音 ↔ 筆電同步看翻譯與打筆記」</strong>。不需在手機重複輸入 API 金鑰，筆電會自動代為執行 Gemini 解析。
+      </p>
+
+      <div class="qr-box" id="syncQrContainer"></div>
+
+      <div class="room-code-banner" id="syncRoomCodeBanner">---</div>
+
+      <div style="display:flex;gap:8px;flex-wrap:wrap;">
+        <button id="btnCopySyncLink" type="button" class="btn" style="flex:1;">
+          <i data-icon="link"></i>
+          <span>複製手機隨身端連結</span>
+        </button>
+        <button id="btnOpenCompanionTab" type="button" class="btn" style="flex:1;" title="在新分頁開啟手機隨身模式，立即測試雙向即時同步">
+          <i data-icon="flask"></i>
+          <span>開啟模擬手機分頁測試</span>
+        </button>
+      </div>
+
+      <div class="field-group">
+        <label class="field-label" for="joinRoomInput">加入其他裝置的 6 碼房號</label>
+        <form id="joinRoomForm" style="display:flex;gap:8px;">
+          <input
+            id="joinRoomInput"
+            type="text"
+            class="text-input"
+            placeholder="輸入房號，例如 842-915"
+            style="font-family:var(--font-mono);text-transform:uppercase;"
+          />
+          <button id="btnJoinRoomSubmit" type="submit" class="btn btn-primary">連線切換</button>
+        </form>
+      </div>
+
+      <div class="field-group">
+        <div class="field-header-row">
+          <span class="field-label">目前在線同步裝置</span>
+          <button id="btnShareKeyToPeers" type="button" class="btn btn-sm btn-subtle" title="僅透過記憶體暫時傳送金鑰給房內配對裝置，不會寫入伺服器硬碟">
+            <i data-icon="key" class="icon-sm"></i>
+            <span>同步金鑰至配對手機</span>
+          </button>
+        </div>
+        <div class="peer-list" id="syncPeerList"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal 2: Gemini API Key & Device Preferences -->
+  <div class="modal-backdrop hidden" id="settingsModalBackdrop" role="dialog" aria-modal="true" aria-labelledby="settingsModalTitle">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3 id="settingsModalTitle">
+          <i data-icon="key"></i>
+          <span>Google Gemini API 與裝置設定</span>
+        </h3>
+        <button id="btnCloseSettingsModal" type="button" class="btn btn-sm btn-subtle">
+          <i data-icon="x" class="icon-sm"></i>
+          <span>關閉</span>
+        </button>
+      </div>
+
+      <p style="margin:0;font-size:0.85rem;color:var(--text-secondary);">
+        本系統已全面適配最新 <strong>Gemini 3.5 / Gemini 4 多模態 API 規範</strong>（使用安全 <code>x-goog-api-key</code> 標頭、移除舊版已棄用取樣參數，並支援模型自動備援）。若伺服器已設定 <code>.env</code> 的 <code>GEMINI_API_KEY</code>，此欄位可留空直接使用。
+      </p>
+
+      <div class="field-group">
+        <label class="field-label" for="geminiApiKeyInput">Google AI Studio Gemini API Key</label>
+        <input
+          id="geminiApiKeyInput"
+          type="password"
+          class="text-input"
+          placeholder="貼上 AIzaSy... 開頭的金鑰（若後端 .env 已設定可留空）"
+          autocomplete="off"
+        />
+      </div>
+
+      <div class="field-group">
+        <label class="field-label" for="geminiModelSelect">Gemini 模型選擇（已排除 2026/12 停用之舊版 2.5 模型）</label>
+        <select id="geminiModelSelect" class="select-input">
+          <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite（推薦首選：極速原音轉譯、免費與付費版皆開放）</option>
+          <option value="gemini-4-hydrogen">gemini-4-hydrogen（最新第 4 代通用多模態：免費與付費版皆開放、1M 上下文）</option>
+          <option value="gemini-3.6-flash">gemini-3.6-flash（進階多模態圖表與複雜推理）</option>
+          <option value="gemini-3.8-flash">gemini-3.8-flash（高階推理 Flash 模型）</option>
+          <option value="gemini-2.5-flash-lite">gemini-2.5-flash-lite（向下相容輕量備援）</option>
+        </select>
+      </div>
+
+      <div class="field-group">
+        <label class="field-label" for="deviceLabelInput">本機裝置識別名稱（雙機同步時顯示）</label>
+        <input
+          id="deviceLabelInput"
+          type="text"
+          class="text-input"
+          placeholder="例：MacBook 筆記台 或 iPhone 隨身拍"
+        />
+      </div>
+
+      <div id="apiVerifyFeedback" style="font-size:0.84rem;color:var(--text-secondary);"></div>
+
+      <div style="display:flex;justify-content:flex-end;gap:8px;">
+        <button id="btnTestGeminiKey" type="button" class="btn">連線測試</button>
+        <button id="btnSaveSettings" type="button" class="btn btn-primary">儲存設定</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal 3: Slide Image Lightbox -->
+  <div class="modal-backdrop hidden" id="slideLightboxBackdrop" role="dialog" aria-modal="true" aria-labelledby="lightboxSlideTitle">
+    <div class="modal-card modal-wide">
+      <div class="modal-header">
+        <h3 id="lightboxSlideTitle">演講投影片檢視</h3>
+        <button id="btnCloseLightbox" type="button" class="btn btn-sm btn-subtle">
+          <i data-icon="x" class="icon-sm"></i>
+          <span>關閉</span>
+        </button>
+      </div>
+      <img
+        id="lightboxSlideImg"
+        src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"
+        alt="放大的演講投影片"
+        style="width:100%;height:auto;border-radius:var(--radius-sm);border:1px solid var(--border-subtle);"
+      />
+      <ul id="lightboxSlidePoints" class="slide-points" style="font-size:0.92rem;"></ul>
+    </div>
+  </div>
+
+  <div class="toast-stack" id="toastStack" aria-live="polite"></div>
+
+  <script type="module" src="/js/app.js"></script>
+</body>
+</html>

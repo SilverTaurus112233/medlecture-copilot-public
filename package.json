@@ -1,0 +1,15 @@
+{
+  "name": "medlecture-copilot",
+  "version": "1.0.0",
+  "description": "醫學會大師英文演講同步轉寫、台灣醫界慣用繁中翻譯、時間軸原音回放與雙機協同筆記系統 (Pure Google Gemini API + Zero-Dependency Node 22 WebSocket PWA)",
+  "type": "module",
+  "main": "server/index.js",
+  "scripts": {
+    "start": "node server/index.js",
+    "dev": "node --watch server/index.js",
+    "test": "node --test tests/*.test.js"
+  },
+  "dependencies": {
+    "ffmpeg-static": "^5.2.0"
+  }
+}

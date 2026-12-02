@@ -1,0 +1,2195 @@
+import {
+  MEDICAL_SPECIALTIES,
+  getSpecialtyById,
+  DEMO_LECTURE_META,
+  DEMO_SEGMENTS,
+  createDemoSpeechWavBase64,
+  createDemoSlideDataUrl
+} from './specialties.js';
+import {
+  DEFAULT_GEMINI_MODEL,
+  normalizeGeminiModel,
+  verifyGeminiKey,
+  extractAbstractKeywords,
+  transcribeAndTranslateChunk,
+  analyzeSlideWithGemini,
+  generateLectureSummary
+} from './geminiClient.js';
+import { LectureAudioEngine, getLocalAudioBlob } from './audioEngine.js';
+import { RoomSyncClient, compressImageToDataUrl, urlToBase64 } from './syncClient.js';
+import { renderQrSvg } from './qrcode.js';
+import {
+  formatTimestamp,
+  buildMarkdownReport,
+  downloadTextFile,
+  exportWordDocument
+} from './exporter.js';
+import { icon, hydrateIcons } from './icons.js';
+
+const STORAGE_KEYS = {
+  apiKey: 'medlecture_gemini_api_key',
+  model: 'medlecture_gemini_model',
+  sourceLang: 'medlecture_source_lang',
+  roomCode: 'medlecture_last_room',
+  deviceLabel: 'medlecture_device_label',
+  theme: 'medlecture_theme_v2'
+};
+
+const state = {
+  apiKey: localStorage.getItem(STORAGE_KEYS.apiKey) || '',
+  hasServerGeminiKey: false,
+  model: normalizeGeminiModel(localStorage.getItem(STORAGE_KEYS.model) || DEFAULT_GEMINI_MODEL),
+  sourceLang: localStorage.getItem(STORAGE_KEYS.sourceLang) || 'auto',
+  deviceLabel: '',
+  viewMode: 'desktop',
+  theme: localStorage.getItem(STORAGE_KEYS.theme) || 'light',
+  filter: 'all',
+  showEnglish: true,
+  autoScroll: true,
+  playingSegmentId: null,
+  noteLockedMs: null,
+  demoRunning: false,
+  peers: [],
+  session: {
+    roomCode: '',
+    displayCode: '---',
+    title: '未命名醫學演講場次',
+    speaker: '',
+    specialty: 'nephrology',
+    abstractText: '',
+    keywords: [...MEDICAL_SPECIALTIES[0].keywords],
+    slideExtractedTerms: [],
+    elapsedMs: 0,
+    isRecording: false,
+    activeMicDevice: null,
+    segments: [],
+    notes: [],
+    slides: [],
+    summary: null
+  }
+};
+
+// DOM References
+const el = (id) => document.getElementById(id);
+
+function showToast(message, durationMs = 3400) {
+  const stack = el('toastStack');
+  if (!stack) return;
+  const item = document.createElement('div');
+  item.className = 'toast-msg';
+  item.textContent = message;
+  stack.appendChild(item);
+  setTimeout(() => {
+    item.remove();
+  }, durationMs);
+}
+
+function escapeHtml(str) {
+  return String(str ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function formatZhWithTerms(zhText, preservedTerms = []) {
+  if (!zhText) return '';
+  let safe = escapeHtml(zhText);
+
+  const candidates = Array.from(
+    new Set([
+      ...(preservedTerms || []),
+      ...((state.session.keywords || []).filter((k) => /[A-Za-z]{2,}/.test(k)))
+    ])
+  )
+    .map((t) => t.trim())
+    .filter((t) => t.length >= 2)
+    .sort((a, b) => b.length - a.length);
+
+  if (candidates.length === 0) return safe;
+
+  const escapedRegexParts = candidates
+    .slice(0, 60)
+    .map((t) => escapeHtml(t).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+
+  if (!escapedRegexParts.length) return safe;
+  const pattern = new RegExp(`(?<![A-Za-z0-9-])(${escapedRegexParts.join('|')})(?![A-Za-z0-9-])`, 'g');
+  return safe.replace(pattern, '<span class="med-term">$1</span>');
+}
+
+function getEffectiveElapsedMs() {
+  if (audioEngine.isRecording) {
+    return audioEngine.getCurrentElapsedMs();
+  }
+  return state.session.elapsedMs || 0;
+}
+
+function findNearestSegmentId(timestampMs) {
+  const segs = state.session.segments || [];
+  if (!segs.length) return null;
+  for (let i = segs.length - 1; i >= 0; i--) {
+    const s = segs[i];
+    if (timestampMs >= s.startTimeMs - 1500 && timestampMs <= (s.endTimeMs || s.startTimeMs) + 12000) {
+      return s.id;
+    }
+  }
+  return segs[segs.length - 1]?.id || null;
+}
+
+function hasDirectGemini() {
+  return Boolean(state.apiKey || state.hasServerGeminiKey);
+}
+
+function peerHasApiKey() {
+  return state.peers.some((p) => p.hasApiKey);
+}
+
+// Initialize Audio Engine
+const audioEngine = new LectureAudioEngine({
+  onLevel(level, elapsedMs) {
+    state.session.elapsedMs = elapsedMs;
+    updateClockUi(elapsedMs, true, level);
+    if (state.noteLockedMs === null) {
+      el('lockedTimeBadge').textContent = `@${formatTimestamp(elapsedMs)}`;
+    }
+    const now = Date.now();
+    if (!audioEngine._lastTickSent || now - audioEngine._lastTickSent > 900) {
+      audioEngine._lastTickSent = now;
+      syncClient.send({
+        type: 'CLOCK_TICK',
+        elapsedMs,
+        isRecording: true,
+        level
+      });
+    }
+  },
+  onInterim(text, elapsedMs) {
+    renderInterimBar(text);
+    syncClient.send({
+      type: 'LIVE_INTERIM',
+      text,
+      elapsedMs
+    });
+  },
+  async onUtteranceChunk({ segmentId, startTimeMs, endTimeMs, base64Wav, draftHint }) {
+    await handleRecordedUtterance({
+      segmentId,
+      startTimeMs,
+      endTimeMs,
+      base64Wav,
+      draftHint
+    });
+  },
+  onStop(finalElapsedMs) {
+    state.session.isRecording = false;
+    state.session.activeMicDevice = null;
+    state.session.elapsedMs = finalElapsedMs;
+    updateRecordingControlsUi();
+    renderInterimBar('');
+    syncClient.send({
+      type: 'SESSION_META_UPDATE',
+      patch: {
+        isRecording: false,
+        activeMicDevice: null,
+        elapsedMs: finalElapsedMs
+      }
+    });
+  },
+  onError(err) {
+    showToast(`收音錯誤：${err.message || err}`);
+    updateRecordingControlsUi();
+  }
+});
+
+// Initialize Sync Client
+const syncClient = new RoomSyncClient({
+  onConnectionChange(online) {
+    const dot = el('syncStatusDot');
+    if (dot) dot.classList.toggle('online', online);
+    updatePeersUi();
+  },
+  async onEvent(msg) {
+    switch (msg.type) {
+      case 'SESSION_STATE': {
+        if (typeof msg.hasServerGeminiKey === 'boolean') {
+          state.hasServerGeminiKey = msg.hasServerGeminiKey;
+        }
+        if (msg.session) {
+          state.session = msg.session;
+          localStorage.setItem(STORAGE_KEYS.roomCode, state.session.roomCode);
+          audioEngine.setBaseElapsedMs(state.session.elapsedMs || 0);
+          syncUrlQueryRoom(state.session.roomCode);
+          renderAll();
+        }
+        if (msg.peers) {
+          state.peers = msg.peers;
+          updatePeersUi();
+        }
+        break;
+      }
+
+      case 'PEERS_UPDATE': {
+        state.peers = msg.peers || [];
+        updatePeersUi();
+        break;
+      }
+
+      case 'SESSION_META_UPDATE': {
+        Object.assign(state.session, msg.patch || {});
+        if (!audioEngine.isRecording && typeof msg.patch?.elapsedMs === 'number') {
+          audioEngine.setBaseElapsedMs(msg.patch.elapsedMs);
+        }
+        renderSessionMetaInputs();
+        renderKeywordCloud();
+        updateRecordingControlsUi();
+        break;
+      }
+
+      case 'CLOCK_TICK': {
+        if (!audioEngine.isRecording) {
+          state.session.elapsedMs = msg.elapsedMs ?? state.session.elapsedMs;
+          state.session.isRecording = Boolean(msg.isRecording);
+          updateClockUi(state.session.elapsedMs, state.session.isRecording, msg.level || 0);
+          if (state.noteLockedMs === null) {
+            el('lockedTimeBadge').textContent = `@${formatTimestamp(state.session.elapsedMs)}`;
+          }
+        }
+        break;
+      }
+
+      case 'LIVE_INTERIM': {
+        if (!audioEngine.isRecording) {
+          renderInterimBar(msg.text ? `[${msg.deviceLabel}] ${msg.text}` : '');
+        }
+        break;
+      }
+
+      case 'SEGMENT_UPSERT': {
+        if (msg.segment) {
+          upsertLocalList(state.session.segments, msg.segment, 'startTimeMs');
+          if (Array.isArray(msg.keywords)) {
+            state.session.keywords = msg.keywords;
+            renderKeywordCloud();
+          }
+          renderTimeline();
+          renderCompanionFeed();
+        }
+        break;
+      }
+
+      case 'SEGMENT_DELETE': {
+        state.session.segments = state.session.segments.filter((s) => s.id !== msg.segmentId);
+        renderTimeline();
+        renderCompanionFeed();
+        break;
+      }
+
+      case 'NOTE_UPSERT': {
+        if (msg.note) {
+          upsertLocalList(state.session.notes, msg.note, 'timestampMs');
+          renderTimeline();
+          renderCompanionFeed();
+        }
+        break;
+      }
+
+      case 'NOTE_DELETE': {
+        state.session.notes = state.session.notes.filter((n) => n.id !== msg.noteId);
+        renderTimeline();
+        break;
+      }
+
+      case 'SLIDE_UPSERT': {
+        if (msg.slide) {
+          upsertLocalList(state.session.slides, msg.slide, 'timestampMs');
+          if (Array.isArray(msg.slideExtractedTerms)) {
+            state.session.slideExtractedTerms = msg.slideExtractedTerms;
+          }
+          if (Array.isArray(msg.keywords)) {
+            state.session.keywords = msg.keywords;
+            renderKeywordCloud();
+          }
+          renderTimeline();
+          renderCompanionFeed();
+        }
+        break;
+      }
+
+      case 'SLIDE_DELETE': {
+        state.session.slides = state.session.slides.filter((s) => s.id !== msg.slideId);
+        renderTimeline();
+        break;
+      }
+
+      case 'SUMMARY_UPDATE': {
+        state.session.summary = msg.summary;
+        renderSummaryPane();
+        showToast('會後結構化總結已更新');
+        break;
+      }
+
+      case 'SHARED_API_KEY': {
+        if (msg.apiKey) {
+          state.apiKey = msg.apiKey;
+          state.model = normalizeGeminiModel(msg.model || state.model);
+          localStorage.setItem(STORAGE_KEYS.apiKey, state.apiKey);
+          localStorage.setItem(STORAGE_KEYS.model, state.model);
+          updateApiKeyBadge();
+          syncClient.updatePeerMeta({ hasApiKey: true });
+          showToast(`已接收來自「${msg.fromDevice}」同步的 Gemini 金鑰`);
+        }
+        break;
+      }
+
+      case 'DELEGATE_AUDIO_AI': {
+        if (hasDirectGemini() && msg.audioUrl && msg.segmentId) {
+          runDelegatedAudioTranscription(msg);
+        }
+        break;
+      }
+
+      case 'DELEGATE_SLIDE_AI': {
+        if (hasDirectGemini() && msg.imageUrl && msg.slideId) {
+          runDelegatedSlideVision(msg);
+        }
+        break;
+      }
+
+      default:
+        break;
+    }
+  }
+});
+
+function upsertLocalList(arr, item, sortKey) {
+  const idx = arr.findIndex((x) => x.id === item.id);
+  if (idx >= 0) {
+    arr[idx] = { ...arr[idx], ...item };
+  } else {
+    arr.push(item);
+  }
+  if (sortKey) {
+    arr.sort((a, b) => (a[sortKey] ?? 0) - (b[sortKey] ?? 0));
+  }
+}
+
+function syncUrlQueryRoom(roomCode) {
+  if (!roomCode) return;
+  const url = new URL(window.location.href);
+  url.searchParams.set('room', roomCode);
+  if (state.viewMode === 'companion') {
+    url.searchParams.set('view', 'companion');
+  } else {
+    url.searchParams.delete('view');
+  }
+  window.history.replaceState({}, '', url.toString());
+}
+
+async function handleRecordedUtterance({
+  segmentId,
+  startTimeMs,
+  endTimeMs,
+  base64Wav,
+  draftHint
+}) {
+  const hasLocalKey = hasDirectGemini();
+  const canDelegate = !hasLocalKey && peerHasApiKey();
+
+  try {
+    const uploadRes = await fetch(`/api/sessions/${state.session.roomCode}/audio`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        segmentId,
+        startTimeMs,
+        endTimeMs,
+        base64Audio: base64Wav,
+        englishDraft: draftHint || '（正在由 Gemini 多模態音訊解析原音...）',
+        zhTw: hasLocalKey || canDelegate
+          ? 'Gemini 正在聆聽大師原音並翻譯為台灣醫界繁體中文...'
+          : '尚未設定 Gemini API Key（原音已安全保存，設定金鑰後可點擊「重試轉譯」）',
+        needsAi: hasLocalKey || canDelegate,
+        delegateToPeerAi: canDelegate,
+        deviceLabel: state.deviceLabel
+      })
+    });
+    const uploadData = await uploadRes.json();
+
+    if (hasLocalKey) {
+      await executeLocalAudioGemini({
+        segmentId,
+        startTimeMs,
+        endTimeMs,
+        base64Wav,
+        audioUrl: uploadData.audioUrl,
+        draftHint
+      });
+    }
+  } catch (err) {
+    showToast(`音訊段落處理失敗：${err.message}`);
+  }
+}
+
+async function executeLocalAudioGemini({
+  segmentId,
+  startTimeMs,
+  endTimeMs,
+  base64Wav,
+  audioUrl,
+  draftHint
+}) {
+  try {
+    const recentSegments = (state.session.segments || [])
+      .filter((s) => !s.pendingAi && s.id !== segmentId)
+      .slice(-3);
+
+    const result = await transcribeAndTranslateChunk({
+      apiKey: state.apiKey,
+      useServerProxy: state.hasServerGeminiKey && !state.apiKey,
+      model: state.model,
+      base64Wav,
+      mimeType: 'audio/wav',
+      sourceLangMode: state.sourceLang || 'auto',
+      lectureMeta: state.session,
+      recentSegments,
+      draftHint
+    });
+
+    if (!result.isSpeech || (!result.english?.trim() && !result.zhTw?.trim())) {
+      syncClient.send({ type: 'SEGMENT_DELETE', segmentId });
+      return;
+    }
+
+    const existing = state.session.segments.find((s) => s.id === segmentId) || {};
+    const finalSeg = {
+      ...existing,
+      id: segmentId,
+      startTimeMs,
+      endTimeMs,
+      english: result.english,
+      zhTw: result.zhTw,
+      preservedTerms: result.preservedTerms || [],
+      hasAudio: true,
+      audioUrl: audioUrl || existing.audioUrl,
+      pendingAi: false
+    };
+
+    syncClient.send({
+      type: 'SEGMENT_UPSERT',
+      segment: finalSeg,
+      newKeywords: result.newKeywords || []
+    });
+  } catch (err) {
+    const existing = state.session.segments.find((s) => s.id === segmentId) || {};
+    syncClient.send({
+      type: 'SEGMENT_UPSERT',
+      segment: {
+        ...existing,
+        id: segmentId,
+        startTimeMs,
+        endTimeMs,
+        zhTw: `Gemini 轉譯失敗（${err.message}）— 原音已保存，可點擊「重試轉譯」`,
+        pendingAi: false
+      }
+    });
+  }
+}
+
+async function runDelegatedAudioTranscription({
+  segmentId,
+  audioUrl,
+  startTimeMs,
+  endTimeMs,
+  englishDraft
+}) {
+  try {
+    const { base64 } = await urlToBase64(audioUrl);
+    await executeLocalAudioGemini({
+      segmentId,
+      startTimeMs,
+      endTimeMs,
+      base64Wav: base64,
+      audioUrl,
+      draftHint: englishDraft
+    });
+  } catch (err) {
+    console.error('Delegated audio AI error:', err);
+  }
+}
+
+async function retranslateSegment(segment) {
+  if (!hasDirectGemini()) {
+    openSettingsModal();
+    showToast('請先填入 Google Gemini API Key');
+    return;
+  }
+  try {
+    showToast(`正在重新以 Gemini 聆聽 [${formatTimestamp(segment.startTimeMs)}] 原音...`);
+    let base64Wav = null;
+    const localBlob = await getLocalAudioBlob(segment.id);
+    if (localBlob) {
+      base64Wav = await new Promise((resolve, reject) => {
+        const r = new FileReader();
+        r.onload = () => resolve(String(r.result).split(',')[1]);
+        r.onerror = () => reject(r.error);
+        r.readAsDataURL(localBlob);
+      });
+    } else if (segment.audioUrl) {
+      const res = await urlToBase64(segment.audioUrl);
+      base64Wav = res.base64;
+    }
+    if (!base64Wav) {
+      showToast('找不到此段落的原音檔');
+      return;
+    }
+    await executeLocalAudioGemini({
+      segmentId: segment.id,
+      startTimeMs: segment.startTimeMs,
+      endTimeMs: segment.endTimeMs,
+      base64Wav,
+      audioUrl: segment.audioUrl,
+      draftHint: segment.english
+    });
+  } catch (err) {
+    showToast(`重新轉譯失敗：${err.message}`);
+  }
+}
+
+// Slide Capture & Vision Analysis
+async function handleSlideFileOrBlob(fileOrBlob) {
+  if (!fileOrBlob) return;
+  const timestampMs = getEffectiveElapsedMs();
+  const slideId = `slide_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+  const hasLocalKey = hasDirectGemini();
+  const canDelegate = !hasLocalKey && peerHasApiKey();
+
+  try {
+    showToast('正在壓縮並同步演講投影片...');
+    const { dataUrl, mimeType } = await compressImageToDataUrl(fileOrBlob, 1440, 0.84);
+
+    const res = await fetch(`/api/sessions/${state.session.roomCode}/slides`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        slideId,
+        timestampMs,
+        base64Image: dataUrl,
+        mimeType,
+        title: hasLocalKey || canDelegate ? 'Gemini 正在解析投影片圖表與數據...' : '已嵌入演講投影片',
+        needsAi: hasLocalKey || canDelegate,
+        delegateToPeerAi: canDelegate,
+        deviceLabel: state.deviceLabel
+      })
+    });
+    const uploaded = await res.json();
+
+    if (hasLocalKey) {
+      await executeLocalSlideGemini({
+        slideId,
+        timestampMs,
+        base64Image: dataUrl,
+        mimeType,
+        imageUrl: uploaded.imageUrl
+      });
+    } else if (canDelegate) {
+      showToast('投影片已同步至筆電，正由筆電代為執行 Gemini 解析');
+    } else {
+      showToast('投影片已嵌入時間軸（設定 Gemini 金鑰後可解析圖表數據）');
+    }
+  } catch (err) {
+    showToast(`投影片上傳失敗：${err.message}`);
+  }
+}
+
+async function executeLocalSlideGemini({
+  slideId,
+  timestampMs,
+  base64Image,
+  mimeType,
+  imageUrl
+}) {
+  try {
+    const vision = await analyzeSlideWithGemini({
+      apiKey: state.apiKey,
+      useServerProxy: state.hasServerGeminiKey && !state.apiKey,
+      model: state.model,
+      base64Image,
+      mimeType,
+      lectureMeta: state.session
+    });
+
+    const updatedSlide = {
+      id: slideId,
+      timestampMs,
+      imageUrl,
+      mimeType,
+      title: vision.title || '演講投影片重點',
+      keyPoints: vision.keyPoints || [],
+      extractedTerms: vision.extractedTerms || [],
+      analyzing: false,
+      authorDevice: state.deviceLabel
+    };
+
+    syncClient.send({
+      type: 'SLIDE_UPSERT',
+      slide: updatedSlide,
+      extractedTerms: vision.extractedTerms || []
+    });
+
+    if (vision.extractedTerms?.length) {
+      showToast(`已解析投影片並將 ${vision.extractedTerms.length} 個醫學詞彙補入即時辨識庫`);
+    }
+  } catch (err) {
+    syncClient.send({
+      type: 'SLIDE_UPSERT',
+      slide: {
+        id: slideId,
+        timestampMs,
+        imageUrl,
+        title: '演講投影片（點擊可放大檢視）',
+        keyPoints: [`Gemini 圖片解析未完成：${err.message}`],
+        analyzing: false
+      }
+    });
+  }
+}
+
+async function runDelegatedSlideVision({ slideId, imageUrl, mimeType, timestampMs }) {
+  try {
+    const { base64 } = await urlToBase64(imageUrl);
+    await executeLocalSlideGemini({
+      slideId,
+      timestampMs,
+      base64Image: base64,
+      mimeType: mimeType || 'image/jpeg',
+      imageUrl
+    });
+  } catch (err) {
+    console.error('Delegated slide AI error:', err);
+  }
+}
+
+// Pinning Notes (with locked start-of-typing timestamp!)
+function addTimestampedNote({ text, tag = 'note', explicitTimestampMs = null, segmentId = undefined }) {
+  const cleanText = String(text || '').trim();
+  if (!cleanText) return;
+
+  const ts = explicitTimestampMs !== null ? explicitTimestampMs : getEffectiveElapsedMs();
+  const linkedSegId = segmentId !== undefined ? segmentId : findNearestSegmentId(ts);
+
+  const note = {
+    id: `note_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    timestampMs: ts,
+    segmentId: linkedSegId,
+    text: cleanText,
+    tag,
+    authorDevice: state.deviceLabel,
+    createdAt: new Date().toISOString()
+  };
+
+  upsertLocalList(state.session.notes, note, 'timestampMs');
+  syncClient.send({ type: 'NOTE_UPSERT', note });
+  renderTimeline();
+  renderCompanionFeed();
+}
+
+// Rendering Functions
+function renderAll() {
+  updateApiKeyBadge();
+  renderSessionMetaInputs();
+  renderKeywordCloud();
+  updateClockUi(getEffectiveElapsedMs(), state.session.isRecording, 0);
+  updateRecordingControlsUi();
+  renderTimeline();
+  renderCompanionFeed();
+  renderSummaryPane();
+  updateSyncModalContent();
+}
+
+function updateApiKeyBadge() {
+  const badge = el('apiKeyStatusBadge');
+  if (!badge) return;
+  if (state.apiKey) {
+    badge.textContent = 'Gemini 就緒';
+  } else if (state.hasServerGeminiKey) {
+    badge.textContent = '伺服器金鑰就緒';
+  } else if (peerHasApiKey()) {
+    badge.textContent = '由配對筆電代算';
+  } else {
+    badge.textContent = '設定金鑰';
+  }
+}
+
+function updateClockUi(ms, isRec, level = 0) {
+  el('lectureClockText').textContent = formatTimestamp(ms);
+  el('clockPill').classList.toggle('is-recording', Boolean(isRec));
+  el('levelMeterFill').style.width = `${Math.round(Math.min(1, level) * 100)}%`;
+}
+
+function updateRecordingControlsUi() {
+  const micBtn = el('btnRecordMic');
+  const tabBtn = el('btnRecordTab');
+  const flushBtn = el('btnFlushChunk');
+
+  if (audioEngine.isRecording) {
+    micBtn.innerHTML = `${icon('stop')}<span>停止收音</span>`;
+    micBtn.className = 'btn btn-danger';
+    tabBtn.disabled = true;
+    flushBtn.hidden = false;
+  } else {
+    micBtn.innerHTML = `${icon('mic')}<span>開始現場收音</span>`;
+    micBtn.className = 'btn btn-primary';
+    tabBtn.disabled = false;
+    flushBtn.hidden = true;
+  }
+}
+
+function renderInterimBar(text) {
+  const bar = el('liveInterimBar');
+  const span = el('liveInterimText');
+  if (!text) {
+    bar.classList.add('hidden');
+    span.textContent = '';
+    return;
+  }
+  bar.classList.remove('hidden');
+  span.innerHTML = `${icon('mic', 'icon-sm')} <span>即時聽寫：${escapeHtml(text)}</span>`;
+}
+
+function renderSessionMetaInputs() {
+  if (document.activeElement !== el('lectureTitleInput')) {
+    el('lectureTitleInput').value = state.session.title || '';
+  }
+  if (document.activeElement !== el('speakerInput')) {
+    el('speakerInput').value = state.session.speaker || '';
+  }
+  if (document.activeElement !== el('specialtySelect')) {
+    el('specialtySelect').value = state.session.specialty || 'nephrology';
+  }
+  if (document.activeElement !== el('abstractTextarea')) {
+    el('abstractTextarea').value = state.session.abstractText || '';
+  }
+  el('companionRoomCode').textContent = state.session.displayCode || state.session.roomCode || '---';
+}
+
+function renderKeywordCloud() {
+  const cloud = el('keywordCloud');
+  const countLabel = el('keywordCountLabel');
+  const keywords = state.session.keywords || [];
+  const slideSet = new Set((state.session.slideExtractedTerms || []).map((t) => t.toLowerCase()));
+
+  countLabel.textContent = String(keywords.length);
+  cloud.innerHTML = '';
+
+  for (const kw of keywords) {
+    const chip = document.createElement('span');
+    chip.className = `kw-chip${slideSet.has(kw.toLowerCase()) ? ' from-slide' : ''}`;
+    chip.innerHTML = `<span>${escapeHtml(kw)}</span><button type="button" title="移除此詞彙" aria-label="移除 ${escapeHtml(kw)}">×</button>`;
+    chip.querySelector('button').addEventListener('click', () => {
+      const next = state.session.keywords.filter((k) => k !== kw);
+      state.session.keywords = next;
+      renderKeywordCloud();
+      syncClient.send({
+        type: 'SESSION_META_UPDATE',
+        patch: { keywords: next }
+      });
+    });
+    cloud.appendChild(chip);
+  }
+}
+
+function renderTimeline() {
+  const stream = el('timelineStream');
+  stream.classList.toggle('hide-english', !state.showEnglish);
+
+  const segments = state.session.segments || [];
+  const slides = state.session.slides || [];
+  const notes = state.session.notes || [];
+
+  const linkedSegIds = new Set(segments.map((s) => s.id));
+  const orphanNotes = notes.filter((n) => !n.segmentId || !linkedSegIds.has(n.segmentId));
+
+  let items = [];
+  for (const seg of segments) {
+    const segNotes = notes.filter((n) => n.segmentId === seg.id);
+    items.push({ kind: 'segment', ts: seg.startTimeMs, seg, segNotes });
+  }
+  for (const sl of slides) {
+    items.push({ kind: 'slide', ts: sl.timestampMs, slide: sl });
+  }
+  for (const on of orphanNotes) {
+    items.push({ kind: 'note', ts: on.timestampMs, note: on });
+  }
+
+  items.sort((a, b) => a.ts - b.ts);
+
+  // Apply filter
+  if (state.filter === 'starred') {
+    items = items.filter(
+      (it) =>
+        (it.kind === 'segment' && (it.seg.starred || it.segNotes.some((n) => n.tag === 'pearl'))) ||
+        (it.kind === 'note' && it.note.tag === 'pearl')
+    );
+  } else if (state.filter === 'question') {
+    items = items.filter(
+      (it) =>
+        (it.kind === 'segment' && (it.seg.questionFlag || it.segNotes.some((n) => n.tag === 'question'))) ||
+        (it.kind === 'note' && it.note.tag === 'question')
+    );
+  } else if (state.filter === 'slides') {
+    items = items.filter((it) => it.kind === 'slide');
+  } else if (state.filter === 'notes') {
+    items = items.filter(
+      (it) =>
+        it.kind === 'note' ||
+        (it.kind === 'segment' && it.segNotes.length > 0)
+    );
+  }
+
+  if (items.length === 0) {
+    stream.innerHTML = `
+      <div class="empty-state">
+        <span class="empty-kicker">Clinical Symposium Copilot</span>
+        <h2>準備好開始記錄醫學演講</h2>
+        <p>支援「現場禮堂麥克風」、「線上研討會分頁純淨音訊」與「手機拍 Slide × 筆電打筆記雙機同步」。</p>
+        <ol class="empty-steps">
+          <li>點擊右上角 <strong>設定金鑰</strong> 填入 Google Gemini API Key（或先按下方「實況演練」直接體驗所有功能）。</li>
+          <li>在右側 <strong>詞庫預載</strong> 選擇醫學專科或貼上講題摘要，讓藥名與臨床試驗代號辨識更精準。</li>
+          <li>需要手機協助拍 Slide 時，點擊上方 <strong>雙機同步</strong> 掃描 QR Code 即可零設定連動。</li>
+        </ol>
+        <div class="empty-actions">
+          <button id="emptyDemoBtn" type="button" class="btn btn-primary">${icon('play', 'icon-sm')}<span>播放臨床試驗演講實況演練</span></button>
+          <button id="emptySyncBtn" type="button" class="btn">${icon('phone', 'icon-sm')}<span>開啟雙機掃碼配對</span></button>
+          <button id="emptyKeyBtn" type="button" class="btn btn-subtle">${icon('key', 'icon-sm')}<span>設定 Gemini API Key</span></button>
+        </div>
+      </div>
+    `;
+    el('emptyDemoBtn')?.addEventListener('click', runDemoLecture);
+    el('emptySyncBtn')?.addEventListener('click', openSyncModal);
+    el('emptyKeyBtn')?.addEventListener('click', openSettingsModal);
+    return;
+  }
+
+  stream.innerHTML = '';
+
+  for (const item of items) {
+    if (item.kind === 'segment') {
+      stream.appendChild(createSegmentCardEl(item.seg, item.segNotes));
+    } else if (item.kind === 'slide') {
+      stream.appendChild(createSlideCardEl(item.slide));
+    } else if (item.kind === 'note') {
+      stream.appendChild(createStandaloneNoteEl(item.note));
+    }
+  }
+
+  if (state.autoScroll) {
+    stream.scrollTop = stream.scrollHeight;
+  }
+}
+
+function createSegmentCardEl(seg, segNotes) {
+  const article = document.createElement('article');
+  article.className = `timeline-item${seg.starred ? ' is-starred' : ''}${seg.questionFlag ? ' is-question' : ''}`;
+
+  const isPlaying = state.playingSegmentId === seg.id;
+  const replayLabel = isPlaying
+    ? `${icon('volume', 'icon-sm')}<span>播放中</span>`
+    : `${icon('play', 'icon-sm')}<span>${formatTimestamp(seg.startTimeMs)}</span>`;
+
+  const notesMarkup = segNotes
+    .map((n) => {
+      const tagIcon =
+        n.tag === 'pearl'
+          ? icon('star', 'icon-sm')
+          : n.tag === 'question'
+          ? icon('question', 'icon-sm')
+          : icon('note', 'icon-sm');
+      const tagText = n.tag === 'pearl' ? '重點' : n.tag === 'question' ? '待查' : '筆記';
+      return `
+        <div class="inline-note-chip tag-${escapeHtml(n.tag || 'note')}" data-note-id="${escapeHtml(n.id)}">
+          <div class="note-chip-content">
+            <span class="note-tag-badge">${tagIcon}<span>${tagText} · ${formatTimestamp(n.timestampMs)}</span></span>
+            <span>${escapeHtml(n.text)}</span>
+          </div>
+          <button type="button" class="icon-flag-btn btn-del-note" data-note-id="${escapeHtml(n.id)}" title="刪除此筆記">${icon('x', 'icon-sm')}</button>
+        </div>
+      `;
+    })
+    .join('');
+
+  article.innerHTML = `
+    <div class="ts-column">
+      <button
+        type="button"
+        class="ts-replay-btn${isPlaying ? ' playing' : ''}"
+        ${seg.hasAudio ? '' : 'disabled'}
+        title="${seg.hasAudio ? '點擊回放此句大師原音（不中斷現場收音）' : '此段落無原音檔'}"
+      >
+        ${replayLabel}
+      </button>
+      <div class="seg-QuickFlags">
+        <button type="button" class="icon-flag-btn btn-star${seg.starred ? ' active-star' : ''}" title="標記為臨床重點 (Clinical Pearl)">${icon('star', 'icon-sm')}</button>
+        <button type="button" class="icon-flag-btn btn-qflag${seg.questionFlag ? ' active-question' : ''}" title="標記為待查證問題">${icon('question', 'icon-sm')}</button>
+        <button type="button" class="icon-flag-btn btn-add-seg-note" title="在此段落新增行內筆記">${icon('note', 'icon-sm')}</button>
+      </div>
+    </div>
+    <div class="item-body">
+      <p class="en-transcript">${escapeHtml(seg.english)}</p>
+      <p class="zh-translation${seg.pendingAi ? ' is-pending' : ''}">
+        ${formatZhWithTerms(seg.zhTw, seg.preservedTerms)}
+      </p>
+      ${segNotes.length ? `<div class="segment-notes-list">${notesMarkup}</div>` : ''}
+      <div class="segment-footer">
+        <span class="segment-source-meta">
+          ${seg.recordedBy ? `收音來源：${escapeHtml(seg.recordedBy)}` : ''}
+        </span>
+        <div style="display:flex;gap:6px;">
+          ${
+            seg.hasAudio
+              ? `<button type="button" class="btn btn-sm btn-subtle btn-retranslate" title="用最新醫學詞庫請 Gemini 重新聽原音翻譯">${icon('refresh', 'icon-sm')}<span>重試轉譯</span></button>`
+              : ''
+          }
+        </div>
+      </div>
+    </div>
+  `;
+
+  article.querySelector('.ts-replay-btn')?.addEventListener('click', async () => {
+    try {
+      await audioEngine.playSegmentAudio(seg, (segId, playing) => {
+        state.playingSegmentId = playing ? segId : null;
+        renderTimeline();
+      });
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+
+  article.querySelector('.btn-star')?.addEventListener('click', () => {
+    seg.starred = !seg.starred;
+    syncClient.send({ type: 'SEGMENT_UPSERT', segment: seg });
+    renderTimeline();
+  });
+
+  article.querySelector('.btn-qflag')?.addEventListener('click', () => {
+    seg.questionFlag = !seg.questionFlag;
+    syncClient.send({ type: 'SEGMENT_UPSERT', segment: seg });
+    renderTimeline();
+  });
+
+  article.querySelector('.btn-add-seg-note')?.addEventListener('click', () => {
+    state.noteLockedMs = seg.startTimeMs;
+    el('lockedTimeBadge').textContent = `@${formatTimestamp(seg.startTimeMs)}`;
+    const input = el('quickNoteInput');
+    input.dataset.targetSegmentId = seg.id;
+    input.focus();
+  });
+
+  article.querySelector('.btn-retranslate')?.addEventListener('click', () => {
+    retranslateSegment(seg);
+  });
+
+  article.querySelectorAll('.btn-del-note').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const noteId = btn.dataset.noteId;
+      state.session.notes = state.session.notes.filter((n) => n.id !== noteId);
+      syncClient.send({ type: 'NOTE_DELETE', noteId });
+      renderTimeline();
+    });
+  });
+
+  return article;
+}
+
+function createSlideCardEl(slide) {
+  const article = document.createElement('article');
+  article.className = 'timeline-item';
+
+  const pointsHtml = (slide.keyPoints || [])
+    .map((kp) => `<li>${formatZhWithTerms(kp, slide.extractedTerms)}</li>`)
+    .join('');
+
+  const termsHtml = (slide.extractedTerms || [])
+    .map((t) => `<span class="med-term">${escapeHtml(t)}</span>`)
+    .join(' ');
+
+  article.innerHTML = `
+    <div class="ts-column">
+      <span class="ts-static">${icon('camera', 'icon-sm')}<span>${formatTimestamp(slide.timestampMs)}</span></span>
+      <button type="button" class="icon-flag-btn btn-del-slide" title="移除此投影片">${icon('x', 'icon-sm')}</button>
+    </div>
+    <div class="item-body">
+      <div class="slide-card-grid">
+        <button type="button" class="slide-thumb-btn" title="點擊放大檢視投影片">
+          <img src="${escapeHtml(slide.imageUrl)}" alt="${escapeHtml(slide.title)}" loading="lazy" />
+        </button>
+        <div class="slide-meta">
+          <h4>${escapeHtml(slide.title || '演講投影片')}</h4>
+          ${
+            slide.analyzing
+              ? `<p style="margin:0;font-size:0.85rem;color:var(--text-muted);font-style:italic;">Gemini Vision 正在讀取圖表數據與專有名詞...</p>`
+              : pointsHtml
+              ? `<ul class="slide-points">${pointsHtml}</ul>`
+              : `<p style="margin:0 0 6px;font-size:0.84rem;color:var(--text-muted);">點擊左側縮圖可全螢幕檢視投影片細節。</p>`
+          }
+          ${
+            termsHtml
+              ? `<div class="slide-terms-row"><span>已自動補入詞庫：</span>${termsHtml}</div>`
+              : ''
+          }
+        </div>
+      </div>
+    </div>
+  `;
+
+  article.querySelector('.slide-thumb-btn')?.addEventListener('click', () => {
+    openSlideLightbox(slide);
+  });
+
+  article.querySelector('.btn-del-slide')?.addEventListener('click', () => {
+    state.session.slides = state.session.slides.filter((s) => s.id !== slide.id);
+    syncClient.send({ type: 'SLIDE_DELETE', slideId: slide.id });
+    renderTimeline();
+  });
+
+  return article;
+}
+
+function createStandaloneNoteEl(note) {
+  const article = document.createElement('article');
+  article.className = 'timeline-item';
+  const tagIcon =
+    note.tag === 'pearl'
+      ? icon('star', 'icon-sm')
+      : note.tag === 'question'
+      ? icon('question', 'icon-sm')
+      : icon('note', 'icon-sm');
+  const tagText = note.tag === 'pearl' ? '臨床重點' : note.tag === 'question' ? '待查問題' : '筆記';
+
+  article.innerHTML = `
+    <div class="ts-column">
+      <span class="ts-static">${formatTimestamp(note.timestampMs)}</span>
+    </div>
+    <div class="item-body">
+      <div class="inline-note-chip tag-${escapeHtml(note.tag || 'note')}">
+        <div class="note-chip-content">
+          <span class="note-tag-badge">${tagIcon}<span>${tagText}</span></span>
+          <span>${escapeHtml(note.text)}</span>
+          ${
+            note.authorDevice
+              ? `<span style="font-size:0.75rem;color:var(--text-muted);">(${escapeHtml(note.authorDevice)})</span>`
+              : ''
+          }
+        </div>
+        <button type="button" class="icon-flag-btn btn-del-standalone" title="刪除此筆記">${icon('x', 'icon-sm')}</button>
+      </div>
+    </div>
+  `;
+
+  article.querySelector('.btn-del-standalone')?.addEventListener('click', () => {
+    state.session.notes = state.session.notes.filter((n) => n.id !== note.id);
+    syncClient.send({ type: 'NOTE_DELETE', noteId: note.id });
+    renderTimeline();
+  });
+
+  return article;
+}
+
+function renderCompanionFeed() {
+  const feed = el('companionFeed');
+  if (!feed) return;
+  const recent = [...(state.session.segments || [])].slice(-6).reverse();
+  if (!recent.length) {
+    feed.innerHTML = `<div class="summary-section"><p style="margin:0;color:var(--text-secondary);">目前尚無字幕段落。筆電或手機開始收音後，最新雙語翻譯會即時同步顯示於此。</p></div>`;
+    return;
+  }
+  feed.innerHTML = recent
+    .map(
+      (s) => `
+      <div class="summary-section">
+        <div class="companion-seg-meta">
+          <span style="display:inline-flex;align-items:center;gap:5px;">[${formatTimestamp(s.startTimeMs)}]${s.starred ? icon('star', 'icon-sm') : ''}${s.questionFlag ? icon('question', 'icon-sm') : ''}</span>
+          <span>${escapeHtml(s.recordedBy || '')}</span>
+        </div>
+        <p style="margin:0 0 4px;font-size:0.95rem;font-weight:600;">${formatZhWithTerms(s.zhTw, s.preservedTerms)}</p>
+        <p style="margin:0;font-size:0.8rem;color:var(--text-secondary);">${escapeHtml(s.english)}</p>
+      </div>
+    `
+    )
+    .join('');
+}
+
+function renderSummaryPane() {
+  const box = el('summaryContentBox');
+  const sum = state.session.summary;
+  if (!sum) {
+    box.innerHTML = `
+      <div class="summary-section">
+        <h4>尚未產出會後總結</h4>
+        <p style="margin:0;color:var(--text-secondary);">
+          演講進行中或結束後點擊上方按鈕，Gemini 將整合「雙語逐字稿 + 投影片數據 + 您的個人星號與筆記」產出 Take-Home Messages 與臨床試驗表格。
+        </p>
+      </div>
+    `;
+    return;
+  }
+
+  const takeHomes = (sum.takeHomeMessages || [])
+    .map((m) => `<li>${formatZhWithTerms(m)}</li>`)
+    .join('');
+
+  const trialRows = (sum.clinicalTrials || [])
+    .map(
+      (t) => `
+      <tr>
+        <td><strong>${escapeHtml(t.trialAndRegimen)}</strong></td>
+        <td>${escapeHtml(t.population)}</td>
+        <td style="font-family:var(--font-mono);">${escapeHtml(t.keyData)}</td>
+        <td>${escapeHtml(t.clinicalImplication)}</td>
+      </tr>
+    `
+    )
+    .join('');
+
+  const actions = (sum.actionItemsAndNotes || [])
+    .map((a) => `<li>${escapeHtml(a)}</li>`)
+    .join('');
+
+  box.innerHTML = `
+    <div class="summary-section">
+      <h4>Executive Summary</h4>
+      <p style="margin:0;">${formatZhWithTerms(sum.executiveSummary)}</p>
+    </div>
+    ${
+      takeHomes
+        ? `<div class="summary-section"><h4>Take-Home Messages</h4><ul>${takeHomes}</ul></div>`
+        : ''
+    }
+    ${
+      trialRows
+        ? `<div class="summary-section">
+             <h4>關鍵臨床試驗與數據</h4>
+             <div style="overflow-x:auto;">
+               <table class="trials-mini-table">
+                 <thead><tr><th>試驗/處方</th><th>族群</th><th>數據</th><th>臨床意義</th></tr></thead>
+                 <tbody>${trialRows}</tbody>
+               </table>
+             </div>
+           </div>`
+        : ''
+    }
+    ${
+      actions
+        ? `<div class="summary-section"><h4>個人筆記與後續待查事項</h4><ul>${actions}</ul></div>`
+        : ''
+    }
+  `;
+}
+
+function updatePeersUi() {
+  const count = Math.max(1, state.peers.length);
+  el('syncBtnLabel').textContent = `雙機同步 (${count})`;
+  el('companionPeerStatus').textContent = syncClient.connected
+    ? `已連線（房內 ${count} 台裝置同步中）`
+    : '重新連線中...';
+  updateApiKeyBadge();
+  updateSyncModalContent();
+}
+
+function getCompanionPairingUrl() {
+  const url = new URL(window.location.origin + '/');
+  url.searchParams.set('room', state.session.roomCode);
+  url.searchParams.set('view', 'companion');
+  return url.toString();
+}
+
+function updateSyncModalContent() {
+  const qrBox = el('syncQrContainer');
+  const codeBanner = el('syncRoomCodeBanner');
+  const peerList = el('syncPeerList');
+  if (!qrBox || !state.session.roomCode) return;
+
+  const pairingUrl = getCompanionPairingUrl();
+  try {
+    qrBox.innerHTML = renderQrSvg(pairingUrl);
+  } catch (err) {
+    qrBox.textContent = pairingUrl;
+  }
+
+  codeBanner.textContent = state.session.displayCode || state.session.roomCode;
+
+  peerList.innerHTML = (state.peers || [])
+    .map((p) => {
+      const cleanLabel = String(p.deviceLabel || '').replace(/^(?:📱|💻)\s*/u, '');
+      const roleIcon = p.deviceRole === 'companion' ? icon('phone', 'icon-sm') : icon('laptop', 'icon-sm');
+      return `
+      <div class="peer-row">
+        <span style="display:inline-flex;align-items:center;gap:6px;">${roleIcon}<strong>${escapeHtml(cleanLabel)}</strong></span>
+        <span style="display:inline-flex;align-items:center;gap:4px;font-size:0.76rem;color:var(--text-secondary);">
+          ${p.hasApiKey ? `${icon('key', 'icon-sm')}<span>具備 Gemini 運算能力</span>` : '同步終端'}
+        </span>
+      </div>
+    `;
+    })
+    .join('');
+}
+
+async function loadRecentSessionsList() {
+  try {
+    const res = await fetch('/api/sessions');
+    const data = await res.json();
+    const banner = el('cloudSyncStatusBanner');
+    if (banner) {
+      if (data.cloudSync?.enabled) {
+        banner.classList.add('is-synced');
+        banner.innerHTML = `${icon('cloud')}<span>雲端永久同步已啟用（${escapeHtml(data.cloudSync.branch)}）— 休眠重啟與跨裝置皆自動保留場次</span>`;
+      } else {
+        banner.classList.remove('is-synced');
+        banner.innerHTML = `${icon('alert')}<span>尚未設定 GITHUB_SYNC_TOKEN：目前僅暫存於伺服器，休眠重啟後歷史場次會清空</span>`;
+      }
+    }
+    const box = el('recentSessionsList');
+    if (!data.sessions?.length) {
+      box.innerHTML = `<div style="font-size:0.83rem;color:var(--text-muted);">尚無其他歷史場次</div>`;
+      return;
+    }
+    box.innerHTML = '';
+    for (const s of data.sessions) {
+      const row = document.createElement('div');
+      row.className = 'peer-row';
+      row.style.gap = '10px';
+      const isCurrent = s.roomCode === state.session.roomCode;
+      row.innerHTML = `
+        <div style="min-width:0;flex:1;">
+          <div style="font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">
+            ${escapeHtml(s.title)}
+          </div>
+          <div style="font-size:0.75rem;color:var(--text-muted);font-family:var(--font-mono);">
+            房號 ${escapeHtml(s.displayCode)} ｜ ${s.segmentCount} 段・${s.slideCount} 圖・${s.noteCount} 筆記
+          </div>
+        </div>
+        <div style="display:flex;align-items:center;gap:6px;flex-shrink:0;">
+          <button type="button" class="btn btn-sm btn-subtle" data-action="rename" title="重新命名此場次">
+            改名
+          </button>
+          <button type="button" class="btn btn-sm" data-action="load"${isCurrent ? ' disabled' : ''}>
+            ${isCurrent ? '目前場次' : '載入'}
+          </button>
+          <button type="button" class="btn btn-sm btn-danger" data-action="delete" title="刪除此場次與所有逐字稿、錄音與投影片">
+            刪除
+          </button>
+        </div>
+      `;
+
+      row.querySelector('[data-action="load"]')?.addEventListener('click', () => {
+        if (!isCurrent) {
+          syncClient.switchRoom(s.roomCode);
+          el('sideRail')?.classList.remove('mobile-drawer-open');
+          showToast(`已切換至場次 ${s.displayCode}`);
+        }
+      });
+
+      row.querySelector('[data-action="rename"]')?.addEventListener('click', async () => {
+        const nextTitle = window.prompt('請輸入新的演講場次名稱：', s.title);
+        if (nextTitle === null) return;
+        const trimmed = nextTitle.trim();
+        if (!trimmed || trimmed === s.title) return;
+        try {
+          const patchRes = await fetch(`/api/sessions/${encodeURIComponent(s.roomCode)}`, {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ title: trimmed })
+          });
+          if (!patchRes.ok) throw new Error('rename failed');
+          if (isCurrent) {
+            state.session.title = trimmed;
+            const titleInput = el('lectureTitleInput');
+            if (titleInput) titleInput.value = trimmed;
+          }
+          showToast(`已重新命名為「${trimmed}」`);
+          loadRecentSessionsList();
+        } catch {
+          showToast('重新命名失敗，請稍後再試');
+        }
+      });
+
+      row.querySelector('[data-action="delete"]')?.addEventListener('click', async () => {
+        const msg = isCurrent
+          ? `確定要刪除目前場次「${s.title}」（房號 ${s.displayCode}）？\n刪除後將自動切換至其他場次，且所有逐字稿、錄音與投影片皆無法復原。`
+          : `確定要刪除場次「${s.title}」（房號 ${s.displayCode}）？\n此場次的逐字稿、錄音與投影片將會永久移除。`;
+        if (!window.confirm(msg)) return;
+        try {
+          if (isCurrent && audioEngine.isRecording) {
+            await audioEngine.stop();
+          }
+          const delRes = await fetch(`/api/sessions/${encodeURIComponent(s.roomCode)}`, {
+            method: 'DELETE'
+          });
+          if (!delRes.ok) throw new Error('delete failed');
+          showToast(`已刪除場次 ${s.displayCode}`);
+          if (isCurrent) {
+            const remaining = data.sessions.filter((item) => item.roomCode !== s.roomCode);
+            if (remaining.length > 0) {
+              syncClient.switchRoom(remaining[0].roomCode);
+            } else {
+              const spec = getSpecialtyById(state.session.specialty || 'nephrology');
+              const createRes = await fetch('/api/sessions', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  title: '新醫學演講場次',
+                  specialty: spec.id,
+                  keywords: spec.keywords
+                })
+              });
+              const created = await createRes.json();
+              if (created.session?.roomCode) {
+                syncClient.switchRoom(created.session.roomCode);
+              }
+            }
+          }
+          loadRecentSessionsList();
+        } catch {
+          showToast('刪除場次失敗，請稍後再試');
+        }
+      });
+
+      box.appendChild(row);
+    }
+  } catch {
+    // ignore
+  }
+}
+
+// Interactive Demo Rehearsal
+async function runDemoLecture() {
+  if (state.demoRunning) return;
+  state.demoRunning = true;
+  el('btnRunDemo').disabled = true;
+
+  try {
+    const spec = getSpecialtyById('oncology');
+    const mergedKw = Array.from(new Set([...spec.keywords, 'KEYNOTE-189', 'Pemetrexed-Platinum']));
+    syncClient.send({
+      type: 'SESSION_META_UPDATE',
+      patch: {
+        title: DEMO_LECTURE_META.title,
+        speaker: DEMO_LECTURE_META.speaker,
+        specialty: DEMO_LECTURE_META.specialty,
+        abstractText: DEMO_LECTURE_META.abstractText,
+        keywords: mergedKw,
+        isRecording: true,
+        activeMicDevice: 'ASCO 演講廳模擬音軌'
+      }
+    });
+
+    showToast('開始播放臨床試驗演講實況演練（支援雙機同步與點擊秒數原音回放）');
+
+    const baseOffset = getEffectiveElapsedMs();
+    const freqs = [188, 204, 196, 212];
+
+    for (let i = 0; i < DEMO_SEGMENTS.length; i++) {
+      const item = DEMO_SEGMENTS[i];
+      const startMs = baseOffset + item.offsetStartMs;
+      const endMs = baseOffset + item.offsetEndMs;
+
+      // Show live interim simulation
+      const words = item.english.split(' ');
+      const halfDraft = words.slice(0, Math.ceil(words.length * 0.55)).join(' ') + '...';
+      renderInterimBar(halfDraft);
+      syncClient.send({ type: 'LIVE_INTERIM', text: halfDraft, elapsedMs: startMs + 1200 });
+      updateClockUi(startMs + 1500, true, 0.58);
+      syncClient.send({ type: 'CLOCK_TICK', elapsedMs: startMs + 1500, isRecording: true, level: 0.58 });
+
+      await new Promise((r) => setTimeout(r, 950));
+
+      if (item.triggerDemoSlide) {
+        const slideDataUrl = createDemoSlideDataUrl();
+        const slideId = `slide_demo_${Date.now()}`;
+        const upRes = await fetch(`/api/sessions/${state.session.roomCode}/slides`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            slideId,
+            timestampMs: startMs + 800,
+            base64Image: slideDataUrl,
+            mimeType: 'image/jpeg',
+            title: 'KEYNOTE-189: 5-Year Overall Survival Kaplan-Meier Curve',
+            keyPoints: [
+              'Pembrolizumab + Pemetrexed-Platinum 組中位數 OS 達 22.0 個月 vs 對照組 10.6 個月（HR 0.60, 95% CI 0.50–0.72, p < 0.0001）。',
+              '五年 OS 率達 19.4%（安慰劑化療組為 11.3%，儘管有 57.3% 病患後續 Crossover 接受免疫單藥治療）。'
+            ],
+            extractedTerms: ['KEYNOTE-189', 'mOS 22.0 mo', 'Crossover 57.3%', 'Pemetrexed-Platinum'],
+            needsAi: false,
+            deviceLabel: '手機隨身拍 (模擬)'
+          })
+        });
+        const upSlide = await upRes.json();
+        syncClient.send({
+          type: 'SLIDE_UPSERT',
+          slide: upSlide.slide,
+          extractedTerms: ['KEYNOTE-189', 'Crossover', 'Pemetrexed-Platinum']
+        });
+      }
+
+      const wavB64 = createDemoSpeechWavBase64(2.4, freqs[i % freqs.length]);
+      const segId = `seg_demo_${Date.now()}_${i}`;
+      await fetch(`/api/sessions/${state.session.roomCode}/audio`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          segmentId: segId,
+          startTimeMs: startMs,
+          endTimeMs: endMs,
+          base64Audio: wavB64,
+          englishDraft: item.english,
+          zhTw: item.zhTw,
+          preservedTerms: item.preservedTerms,
+          needsAi: false,
+          deviceLabel: 'ASCO 演講廳收音'
+        })
+      });
+
+      updateClockUi(endMs, true, 0.25);
+      syncClient.send({ type: 'CLOCK_TICK', elapsedMs: endMs, isRecording: true, level: 0.25 });
+      renderInterimBar('');
+
+      if (i === 1) {
+        addTimestampedNote({
+          text: '晨會討論重點：東亞病患先排除 EGFR/ALK 後，PD-L1 低表現族群是否仍優先選 KN-189 處方？',
+          tag: 'pearl',
+          explicitTimestampMs: startMs + 3200,
+          segmentId: segId
+        });
+      }
+
+      await new Promise((r) => setTimeout(r, 750));
+    }
+
+    const finalMs = baseOffset + 45000;
+    syncClient.send({
+      type: 'SESSION_META_UPDATE',
+      patch: { isRecording: false, activeMicDevice: null, elapsedMs: finalMs }
+    });
+    updateClockUi(finalMs, false, 0);
+    renderInterimBar('');
+    showToast('演練段落載入完成，可點擊段落秒數回放原音、新增筆記、或至右側產出 AI 總結與匯出');
+  } catch (err) {
+    showToast(`演練執行錯誤：${err.message}`);
+  } finally {
+    state.demoRunning = false;
+    el('btnRunDemo').disabled = false;
+  }
+}
+
+// Modal Helpers
+function openSyncModal() {
+  updateSyncModalContent();
+  el('syncModalBackdrop').classList.remove('hidden');
+}
+
+function openSettingsModal() {
+  el('geminiApiKeyInput').value = state.apiKey;
+  el('geminiModelSelect').value = normalizeGeminiModel(state.model);
+  el('deviceLabelInput').value = state.deviceLabel;
+  el('apiVerifyFeedback').innerHTML =
+    state.hasServerGeminiKey && !state.apiKey
+      ? `<span style="display:inline-flex;align-items:center;gap:6px;color:var(--accent-teal);">${icon('info', 'icon-sm')}<span>偵測到伺服器端已設定 GEMINI_API_KEY，不填寫此欄亦可直接使用。</span></span>`
+      : '';
+  el('settingsModalBackdrop').classList.remove('hidden');
+}
+
+function openSlideLightbox(slide) {
+  el('lightboxSlideTitle').textContent = `[${formatTimestamp(slide.timestampMs)}] ${slide.title || '演講投影片'}`;
+  el('lightboxSlideImg').src = slide.imageUrl;
+  el('lightboxSlidePoints').innerHTML = (slide.keyPoints || [])
+    .map((p) => `<li>${formatZhWithTerms(p, slide.extractedTerms)}</li>`)
+    .join('');
+  el('slideLightboxBackdrop').classList.remove('hidden');
+}
+
+function setViewMode(mode) {
+  state.viewMode = mode === 'companion' ? 'companion' : 'desktop';
+  document.documentElement.setAttribute('data-view', state.viewMode);
+  el('btnViewDesktop').classList.toggle('active', state.viewMode === 'desktop');
+  el('btnViewCompanion').classList.toggle('active', state.viewMode === 'companion');
+  syncUrlQueryRoom(state.session.roomCode);
+  syncClient.updatePeerMeta({ deviceRole: state.viewMode });
+}
+
+function applyTheme(theme) {
+  state.theme = theme === 'dark' ? 'dark' : 'light';
+  document.documentElement.setAttribute('data-theme', state.theme);
+  localStorage.setItem(STORAGE_KEYS.theme, state.theme);
+  el('btnToggleTheme').innerHTML = state.theme === 'dark' ? icon('sun') : icon('moon');
+  const themeMeta = document.querySelector('meta[name="theme-color"]');
+  if (themeMeta) {
+    themeMeta.setAttribute('content', state.theme === 'dark' ? '#111916' : '#1C5947');
+  }
+}
+
+// Bootstrap & Event Listeners
+function init() {
+  hydrateIcons();
+
+  // Populate Specialty Select
+  const specSelect = el('specialtySelect');
+  for (const s of MEDICAL_SPECIALTIES) {
+    const opt = document.createElement('option');
+    opt.value = s.id;
+    opt.textContent = s.label;
+    specSelect.appendChild(opt);
+  }
+
+  applyTheme(state.theme);
+
+  // Parse URL params for QR pairing
+  const params = new URLSearchParams(window.location.search);
+  const urlRoom = params.get('room');
+  const urlView = params.get('view');
+  const isNarrowMobile = window.innerWidth < 680;
+
+  if (urlView === 'companion' || (!urlView && isNarrowMobile && urlRoom)) {
+    state.viewMode = 'companion';
+  }
+  setViewMode(state.viewMode);
+
+  const ua = navigator.userAgent || '';
+  const isIPad = /iPad/i.test(ua) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+  const isIPhone = /iPhone/i.test(ua);
+
+  const savedLabel = localStorage.getItem(STORAGE_KEYS.deviceLabel);
+  if (savedLabel) {
+    state.deviceLabel = savedLabel.replace(/^(?:📱|💻)\s*/u, '');
+  } else {
+    if (isIPhone) {
+      state.deviceLabel = 'iPhone 隨身端';
+    } else if (isIPad) {
+      state.deviceLabel = 'iPad 筆記台';
+    } else {
+      state.deviceLabel = state.viewMode === 'companion' ? '手機隨身端' : '筆電筆記台';
+    }
+  }
+
+  // Hide Tab Audio button on iPadOS / iOS (WebKit doesn't support tab audio capture)
+  if (isIPad || isIPhone || !navigator.mediaDevices || typeof navigator.mediaDevices.getDisplayMedia !== 'function') {
+    el('btnRecordTab').hidden = true;
+  }
+
+  // Responsive mobile rail button visibility
+  const updateResponsiveChrome = () => {
+    el('btnToggleMobileRail').hidden = window.innerWidth > 980 || state.viewMode === 'companion';
+  };
+  updateResponsiveChrome();
+  window.addEventListener('resize', updateResponsiveChrome);
+
+  const initialRoom = urlRoom || localStorage.getItem(STORAGE_KEYS.roomCode) || '';
+  syncClient.connect({
+    roomCode: initialRoom,
+    deviceLabel: state.deviceLabel,
+    deviceRole: state.viewMode,
+    hasApiKey: hasDirectGemini()
+  });
+
+  // Topbar Events
+  el('lectureTitleInput').addEventListener('change', (e) => {
+    const title = e.target.value.trim() || '未命名醫學演講場次';
+    state.session.title = title;
+    syncClient.send({ type: 'SESSION_META_UPDATE', patch: { title } });
+  });
+
+  // Language Mode Selector (Auto EN<->ZH / EN / ZH code-switching)
+  const langSelect = el('sourceLangSelect');
+  if (langSelect) {
+    langSelect.value = state.sourceLang || 'auto';
+    langSelect.addEventListener('change', (e) => {
+      state.sourceLang = e.target.value || 'auto';
+      localStorage.setItem(STORAGE_KEYS.sourceLang, state.sourceLang);
+      audioEngine.setSpeechLang(state.sourceLang);
+      const labelMap = {
+        auto: '已切換為「中英自動雙向」模式',
+        en: '已切換為「英文演講 → 繁中翻譯」模式',
+        zh: '已切換為「華語／中英夾雜 → 繁中精修＋專業英譯」模式'
+      };
+      showToast(labelMap[state.sourceLang] || '已更新語言模式');
+    });
+  }
+
+  el('btnRecordMic').addEventListener('click', async () => {
+    if (audioEngine.isRecording) {
+      await audioEngine.stop();
+      return;
+    }
+    try {
+      await audioEngine.start({
+        sourceType: 'mic',
+        initialElapsedMs: state.session.elapsedMs || 0,
+        speechLang: state.sourceLang || 'auto'
+      });
+      state.session.isRecording = true;
+      state.session.activeMicDevice = state.deviceLabel;
+      updateRecordingControlsUi();
+      syncClient.send({
+        type: 'SESSION_META_UPDATE',
+        patch: { isRecording: true, activeMicDevice: state.deviceLabel }
+      });
+      if (!hasDirectGemini() && !peerHasApiKey()) {
+        showToast('已開始本地原音錄製（填入 Gemini API Key 即可啟用即時台灣醫學繁中翻譯）', 4500);
+      } else {
+        showToast('已啟動現場收音與防休眠保護，講者停頓時自動輸出雙語時間軸');
+      }
+    } catch {
+      // Handled by audioEngine.onError
+    }
+  });
+
+  el('btnRecordTab').addEventListener('click', async () => {
+    if (audioEngine.isRecording) return;
+    try {
+      await audioEngine.start({
+        sourceType: 'tab',
+        initialElapsedMs: state.session.elapsedMs || 0
+      });
+      state.session.isRecording = true;
+      state.session.activeMicDevice = `${state.deviceLabel} (分頁音訊)`;
+      updateRecordingControlsUi();
+      syncClient.send({
+        type: 'SESSION_META_UPDATE',
+        patch: { isRecording: true, activeMicDevice: state.session.activeMicDevice }
+      });
+      showToast('已連線分頁純淨音訊流');
+    } catch {
+      // Handled by audioEngine.onError
+    }
+  });
+
+  el('btnFlushChunk').addEventListener('click', () => {
+    if (audioEngine.flushCurrentChunk(null, { force: true })) {
+      showToast('已手動切段送交 Gemini 翻譯');
+    } else {
+      showToast('目前緩衝區尚無錄音資料');
+    }
+  });
+
+  el('btnRunDemo').addEventListener('click', runDemoLecture);
+
+  el('btnViewDesktop').addEventListener('click', () => {
+    setViewMode('desktop');
+    updateResponsiveChrome();
+  });
+  el('btnViewCompanion').addEventListener('click', () => {
+    setViewMode('companion');
+    updateResponsiveChrome();
+  });
+
+  el('btnToggleMobileRail').addEventListener('click', () => {
+    el('sideRail').classList.toggle('mobile-drawer-open');
+  });
+
+  el('btnCloseMobileRail')?.addEventListener('click', () => {
+    el('sideRail').classList.remove('mobile-drawer-open');
+  });
+
+  el('btnToggleTheme').addEventListener('click', () => {
+    applyTheme(state.theme === 'dark' ? 'light' : 'dark');
+  });
+
+  // Filter Pills & Toggles
+  document.querySelectorAll('.filter-pill').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      document.querySelectorAll('.filter-pill').forEach((b) => b.classList.remove('active'));
+      btn.classList.add('active');
+      state.filter = btn.dataset.filter || 'all';
+      renderTimeline();
+    });
+  });
+
+  el('chkShowEnglish').addEventListener('change', (e) => {
+    state.showEnglish = e.target.checked;
+    renderTimeline();
+  });
+
+  el('chkAutoScroll').addEventListener('change', (e) => {
+    state.autoScroll = e.target.checked;
+  });
+
+  // Quick Note Input with Start-of-Typing Timestamp Lock!
+  const quickInput = el('quickNoteInput');
+  const lockTimestampIfNeeded = () => {
+    if (state.noteLockedMs === null) {
+      state.noteLockedMs = getEffectiveElapsedMs();
+      el('lockedTimeBadge').textContent = `@${formatTimestamp(state.noteLockedMs)} 鎖定`;
+    }
+  };
+  quickInput.addEventListener('focus', lockTimestampIfNeeded);
+  quickInput.addEventListener('input', () => {
+    if (quickInput.value.trim()) {
+      lockTimestampIfNeeded();
+    } else {
+      state.noteLockedMs = null;
+      delete quickInput.dataset.targetSegmentId;
+      el('lockedTimeBadge').textContent = `@${formatTimestamp(getEffectiveElapsedMs())}`;
+    }
+  });
+
+  el('quickNoteForm').addEventListener('submit', (e) => {
+    e.preventDefault();
+    const val = quickInput.value.trim();
+    if (!val) return;
+    const tag = el('noteTagSelect').value;
+    const explicitSegId = quickInput.dataset.targetSegmentId || undefined;
+    addTimestampedNote({
+      text: val,
+      tag,
+      explicitTimestampMs: state.noteLockedMs ?? getEffectiveElapsedMs(),
+      segmentId: explicitSegId
+    });
+    quickInput.value = '';
+    delete quickInput.dataset.targetSegmentId;
+    state.noteLockedMs = null;
+    el('lockedTimeBadge').textContent = `@${formatTimestamp(getEffectiveElapsedMs())}`;
+  });
+
+  // Slide Upload & Clipboard Paste
+  el('slideFileInput').addEventListener('change', (e) => {
+    const file = e.target.files?.[0];
+    if (file) handleSlideFileOrBlob(file);
+    e.target.value = '';
+  });
+
+  el('companionSlideInput').addEventListener('change', (e) => {
+    const file = e.target.files?.[0];
+    if (file) handleSlideFileOrBlob(file);
+    e.target.value = '';
+  });
+
+  window.addEventListener('paste', (e) => {
+    const items = e.clipboardData?.items;
+    if (!items) return;
+    for (const item of items) {
+      if (item.type.startsWith('image/')) {
+        e.preventDefault();
+        const blob = item.getAsFile();
+        if (blob) handleSlideFileOrBlob(blob);
+        break;
+      }
+    }
+  });
+
+  // Companion Mode Actions
+  el('btnCompanionStar').addEventListener('click', () => {
+    const lastSeg = state.session.segments[state.session.segments.length - 1];
+    if (lastSeg) {
+      lastSeg.starred = true;
+      syncClient.send({ type: 'SEGMENT_UPSERT', segment: lastSeg });
+      renderTimeline();
+      renderCompanionFeed();
+      showToast(`已標記 [${formatTimestamp(lastSeg.startTimeMs)}] 為重點並同步至筆電`);
+    } else {
+      addTimestampedNote({ text: '現場重點標記', tag: 'pearl' });
+      showToast('已在當前秒數釘選重點標記');
+    }
+  });
+
+  el('btnCompanionQuestion').addEventListener('click', () => {
+    const lastSeg = state.session.segments[state.session.segments.length - 1];
+    if (lastSeg) {
+      lastSeg.questionFlag = true;
+      syncClient.send({ type: 'SEGMENT_UPSERT', segment: lastSeg });
+      renderTimeline();
+      renderCompanionFeed();
+      showToast(`已標記 [${formatTimestamp(lastSeg.startTimeMs)}] 待查證`);
+    } else {
+      addTimestampedNote({ text: '待確認數據/問題', tag: 'question' });
+      showToast('已新增待查證時間點');
+    }
+  });
+
+  el('companionNoteForm').addEventListener('submit', (e) => {
+    e.preventDefault();
+    const input = el('companionNoteInput');
+    const val = input.value.trim();
+    if (!val) return;
+    addTimestampedNote({ text: val, tag: 'note' });
+    input.value = '';
+    showToast('筆記已同步釘選至筆電時間軸');
+  });
+
+  // Right Side Rail Tabs
+  document.querySelectorAll('.rail-tab-btn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      document.querySelectorAll('.rail-tab-btn').forEach((b) => b.classList.remove('active'));
+      document.querySelectorAll('.rail-pane').forEach((p) => p.classList.remove('active'));
+      btn.classList.add('active');
+      const tab = btn.dataset.tab;
+      if (tab === 'vocab') el('railPaneVocab').classList.add('active');
+      if (tab === 'summary') el('railPaneSummary').classList.add('active');
+      if (tab === 'sessions') {
+        el('railPaneSessions').classList.add('active');
+        loadRecentSessionsList();
+      }
+    });
+  });
+
+  // Vocabulary & Context Controls
+  el('speakerInput').addEventListener('change', (e) => {
+    const speaker = e.target.value.trim();
+    state.session.speaker = speaker;
+    syncClient.send({ type: 'SESSION_META_UPDATE', patch: { speaker } });
+  });
+
+  el('specialtySelect').addEventListener('change', (e) => {
+    const specId = e.target.value;
+    const spec = getSpecialtyById(specId);
+    const merged = Array.from(new Set([...spec.keywords, ...(state.session.slideExtractedTerms || [])]));
+    state.session.specialty = specId;
+    state.session.keywords = merged;
+    renderKeywordCloud();
+    syncClient.send({
+      type: 'SESSION_META_UPDATE',
+      patch: { specialty: specId, keywords: merged }
+    });
+    showToast(`已載入「${spec.label}」預設醫學詞庫`);
+  });
+
+  el('abstractTextarea').addEventListener('change', (e) => {
+    const abstractText = e.target.value.trim();
+    state.session.abstractText = abstractText;
+    syncClient.send({ type: 'SESSION_META_UPDATE', patch: { abstractText } });
+  });
+
+  el('btnExtractAbstractTerms').addEventListener('click', async () => {
+    const abstractText = el('abstractTextarea').value.trim();
+    if (!abstractText && !state.session.title) {
+      showToast('請先輸入講題或貼上演講摘要內容');
+      return;
+    }
+    if (!hasDirectGemini()) {
+      openSettingsModal();
+      showToast('請先設定 Google Gemini API Key');
+      return;
+    }
+    const btn = el('btnExtractAbstractTerms');
+    btn.disabled = true;
+    btn.innerHTML = `${icon('loader', 'icon-sm icon-spin')}<span>抽取中...</span>`;
+    try {
+      const spec = getSpecialtyById(state.session.specialty);
+      const extracted = await extractAbstractKeywords({
+        apiKey: state.apiKey,
+        useServerProxy: state.hasServerGeminiKey && !state.apiKey,
+        model: state.model,
+        title: state.session.title,
+        specialtyLabel: spec.label,
+        abstractText
+      });
+      const merged = Array.from(new Set([...extracted, ...(state.session.keywords || [])]));
+      state.session.keywords = merged;
+      state.session.abstractText = abstractText;
+      renderKeywordCloud();
+      syncClient.send({
+        type: 'SESSION_META_UPDATE',
+        patch: { abstractText, keywords: merged }
+      });
+      showToast(`已從摘要抽取並新增 ${extracted.length} 個專有名詞`);
+    } catch (err) {
+      showToast(`抽取失敗：${err.message}`);
+    } finally {
+      btn.disabled = false;
+      btn.innerHTML = `${icon('sparkle', 'icon-sm')}<span>Gemini 抽取詞彙</span>`;
+    }
+  });
+
+  el('addKeywordForm').addEventListener('submit', (e) => {
+    e.preventDefault();
+    const input = el('newKeywordInput');
+    const raw = input.value.trim();
+    if (!raw) return;
+    const parts = raw.split(/[,，;；]+/).map((s) => s.trim()).filter(Boolean);
+    const merged = Array.from(new Set([...parts, ...(state.session.keywords || [])]));
+    state.session.keywords = merged;
+    input.value = '';
+    renderKeywordCloud();
+    syncClient.send({ type: 'SESSION_META_UPDATE', patch: { keywords: merged } });
+  });
+
+  // Summary & Export Controls
+  el('btnGenerateSummary').addEventListener('click', async () => {
+    if (!state.session.segments?.length && !state.session.slides?.length && !state.session.notes?.length) {
+      showToast('目前時間軸尚無內容可供總結（可先收音或執行「實況演練」）');
+      return;
+    }
+
+    if (!hasDirectGemini()) {
+      // If running the ASCO Demo without an API key, provide an authentic structured summary demonstration
+      if (state.session.title.includes('KEYNOTE-189')) {
+        const demoSummary = {
+          executiveSummary:
+            '本場 ASCO 專題演講回顧 KEYNOTE-189 隨機對照試驗之五年長期追蹤結果：針對無 EGFR 或 ALK 敏感性突變之第一線轉移性非鱗狀 NSCLC 病患，Pembrolizumab 合併 Pemetrexed-Platinum 相較單純化療可將中位數 OS 自 10.6 個月顯著提升至 22.0 個月（HR 0.60），確立其第一線標準治療 (SoC) 地位。',
+          takeHomeMessages: [
+            '第一線 Pembrolizumab + Pemetrexed-Platinum 使五年長期存活率達 19.4%（單純化療組為 11.3%，即便對照組有 57.3% 後續 Crossover 至免疫治療）。',
+            '跨所有 PD-L1 表現量次族群皆具臨床獲益，包含 PD-L1 TPS < 1% 族群（OS HR 0.55）。',
+            '長期追蹤未出現預期外之新毒性訊號，但臨床實務仍須密切監測 Grade 3+ Pneumonitis 與 Nephritis 等 irAE。'
+          ],
+          clinicalTrials: [
+            {
+              trialAndRegimen: 'KEYNOTE-189 (Pembrolizumab + Pemetrexed-Platinum)',
+              population: '1L Metastatic Non-Squamous NSCLC (EGFR/ALK WT)',
+              keyData: 'mOS 22.0 vs 10.6 mo; HR 0.60 (95% CI 0.50–0.72); 5-yr OS 19.4%',
+              clinicalImplication: '不論 PD-L1 TPS 高低皆可作為第一線標準治療選擇'
+            }
+          ],
+          actionItemsAndNotes: [
+            ...(state.session.notes || []).map((n) => `[${formatTimestamp(n.timestampMs)}] ${n.text}`),
+            '確認本院健保給付條款於 PD-L1 TPS < 1% 族群之最新事前審查規定'
+          ],
+          generatedAt: new Date().toISOString()
+        };
+        state.session.summary = demoSummary;
+        syncClient.send({ type: 'SUMMARY_UPDATE', summary: demoSummary });
+        renderSummaryPane();
+        showToast('已生成示範晨會結構化總結（填入 Gemini API Key 後可針對任意真實演講即時生成）');
+        return;
+      }
+      openSettingsModal();
+      showToast('請先填入 Google Gemini API Key 以生成 AI 會後總結');
+      return;
+    }
+
+    const btn = el('btnGenerateSummary');
+    btn.disabled = true;
+    btn.innerHTML = `${icon('loader', 'icon-spin')}<span>Gemini 正在彙整全場重點與臨床數據...</span>`;
+    try {
+      const summary = await generateLectureSummary({
+        apiKey: state.apiKey,
+        useServerProxy: state.hasServerGeminiKey && !state.apiKey,
+        model: state.model,
+        session: state.session,
+        formatMsFn: formatTimestamp
+      });
+      state.session.summary = summary;
+      syncClient.send({ type: 'SUMMARY_UPDATE', summary });
+      renderSummaryPane();
+    } catch (err) {
+      showToast(`總結生成失敗：${err.message}`);
+    } finally {
+      btn.disabled = false;
+      btn.innerHTML = `${icon('sparkle')}<span>由 Gemini 產出結構化晨會總結</span>`;
+    }
+  });
+
+  el('btnExportMd').addEventListener('click', () => {
+    const md = buildMarkdownReport(state.session);
+    const safeTitle = (state.session.title || 'medlecture').replace(/[\\/:*?"<>|]+/g, '_').slice(0, 48);
+    downloadTextFile(`${safeTitle}_${state.session.roomCode}.md`, md);
+    showToast('已匯出 Markdown 筆記（可直接匯入 Obsidian / Notion）');
+  });
+
+  el('btnExportWord').addEventListener('click', async () => {
+    showToast('正在打包投影片與雙語逐字稿為 Word 文件...');
+    await exportWordDocument(state.session);
+  });
+
+  el('btnExportPdf').addEventListener('click', () => {
+    window.print();
+  });
+
+  el('btnExportAudio')?.addEventListener('click', async () => {
+    const btn = el('btnExportAudio');
+    const hasAudio = (state.session.segments || []).some((s) => s.hasAudio || s.audioUrl);
+    if (!hasAudio) {
+      showToast('本場次尚無可匯出的錄音檔（請先開始收音）');
+      return;
+    }
+    btn.disabled = true;
+    const origHtml = btn.innerHTML;
+    btn.innerHTML = `${icon('loader', 'icon-sm icon-spin')}<span>打包錄音中...</span>`;
+    try {
+      const code = state.session.roomCode;
+      const res = await fetch(`/api/sessions/${encodeURIComponent(code)}/audio-export`);
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err.error || '無法匯出錄音檔');
+      }
+      const blob = await res.blob();
+      const safeTitle = (state.session.title || 'medlecture').replace(/[\\/:*?"<>|]+/g, '_').slice(0, 48);
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `${safeTitle}_${code}.mp4`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 5000);
+      showToast('已匯出完整場次錄音檔 (.mp4)');
+    } catch (err) {
+      showToast(`匯出錄音檔失敗：${err.message}`);
+    } finally {
+      btn.disabled = false;
+      btn.innerHTML = origHtml;
+    }
+  });
+
+  // Session Management Controls
+  el('btnNewSession').addEventListener('click', async () => {
+    if (audioEngine.isRecording) await audioEngine.stop();
+    const spec = getSpecialtyById(state.session.specialty || 'nephrology');
+    const res = await fetch('/api/sessions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        title: '新醫學演講場次',
+        specialty: spec.id,
+        keywords: spec.keywords
+      })
+    });
+    const data = await res.json();
+    if (data.session?.roomCode) {
+      syncClient.switchRoom(data.session.roomCode);
+      el('sideRail')?.classList.remove('mobile-drawer-open');
+      loadRecentSessionsList();
+      showToast(`已建立新演講場次（房號 ${data.session.displayCode}）`);
+    }
+  });
+
+  el('btnClearTimeline').addEventListener('click', () => {
+    syncClient.send({ type: 'CLEAR_TIMELINE' });
+    showToast('已清空本場時間軸紀錄');
+  });
+
+  el('btnPruneEmptySessions')?.addEventListener('click', async () => {
+    try {
+      const res = await fetch('/api/sessions');
+      const data = await res.json();
+      const empties = (data.sessions || []).filter(
+        (s) =>
+          s.roomCode !== state.session.roomCode &&
+          !s.segmentCount &&
+          !s.slideCount &&
+          !s.noteCount
+      );
+      if (!empties.length) {
+        showToast('沒有其他可清理的空白場次');
+        return;
+      }
+      if (!window.confirm(`確定要一鍵刪除 ${empties.length} 個空白歷史場次嗎？`)) return;
+      for (const s of empties) {
+        await fetch(`/api/sessions/${encodeURIComponent(s.roomCode)}`, { method: 'DELETE' });
+      }
+      showToast(`已清理 ${empties.length} 個空白場次`);
+      loadRecentSessionsList();
+    } catch {
+      showToast('清理空白場次失敗，請稍後再試');
+    }
+  });
+
+  // Sync Modal Controls
+  el('btnOpenSyncModal').addEventListener('click', openSyncModal);
+  el('btnCloseSyncModal').addEventListener('click', () => {
+    el('syncModalBackdrop').classList.add('hidden');
+  });
+
+  el('btnCopySyncLink').addEventListener('click', async () => {
+    const url = getCompanionPairingUrl();
+    try {
+      await navigator.clipboard.writeText(url);
+      showToast('已複製手機隨身端同步連結');
+    } catch {
+      showToast(url);
+    }
+  });
+
+  el('btnOpenCompanionTab').addEventListener('click', () => {
+    window.open(getCompanionPairingUrl(), '_blank');
+  });
+
+  el('joinRoomForm').addEventListener('submit', (e) => {
+    e.preventDefault();
+    const code = el('joinRoomInput').value.trim();
+    if (!code) return;
+    syncClient.switchRoom(code);
+    el('joinRoomInput').value = '';
+    el('syncModalBackdrop').classList.add('hidden');
+    showToast(`正在連線至同步房號 ${code.toUpperCase()}...`);
+  });
+
+  el('btnShareKeyToPeers').addEventListener('click', () => {
+    if (!state.apiKey) {
+      showToast('本機尚未手動輸入 Gemini API Key（若已設於伺服器 .env 則所有裝置皆自動可用）');
+      return;
+    }
+    syncClient.send({
+      type: 'SHARE_API_KEY',
+      apiKey: state.apiKey,
+      model: state.model
+    });
+    showToast('已將 Gemini 金鑰安全同步至同房號配對裝置（僅存記憶體）');
+  });
+
+  // Settings Modal Controls
+  el('btnOpenSettings').addEventListener('click', openSettingsModal);
+  el('btnCloseSettingsModal').addEventListener('click', () => {
+    el('settingsModalBackdrop').classList.add('hidden');
+  });
+
+  el('btnTestGeminiKey').addEventListener('click', async () => {
+    const key = el('geminiApiKeyInput').value.trim();
+    const model = normalizeGeminiModel(el('geminiModelSelect').value);
+    const fb = el('apiVerifyFeedback');
+    if (!key && !state.hasServerGeminiKey) {
+      fb.innerHTML = `<span style="display:inline-flex;align-items:center;gap:6px;color:var(--accent-coral);">${icon('alert', 'icon-sm')}<span>請先輸入 API Key</span></span>`;
+      return;
+    }
+    fb.innerHTML = `<span style="display:inline-flex;align-items:center;gap:6px;color:var(--text-secondary);">${icon('loader', 'icon-sm icon-spin')}<span>正在向 Google Gemini 伺服器驗證連線...</span></span>`;
+    try {
+      const { usedModel } = await verifyGeminiKey({
+        apiKey: key,
+        useServerProxy: state.hasServerGeminiKey && !key,
+        model
+      });
+      fb.innerHTML = `<span style="display:inline-flex;align-items:center;gap:6px;color:var(--accent-green);">${icon('check', 'icon-sm')}<span>驗證成功，模型 ${escapeHtml(usedModel)} 連線正常。</span></span>`;
+    } catch (err) {
+      fb.innerHTML = `<span style="display:inline-flex;align-items:center;gap:6px;color:var(--accent-coral);">${icon('alert', 'icon-sm')}<span>驗證失敗：${escapeHtml(err.message)}</span></span>`;
+    }
+  });
+
+  el('btnSaveSettings').addEventListener('click', () => {
+    state.apiKey = el('geminiApiKeyInput').value.trim();
+    state.model = normalizeGeminiModel(el('geminiModelSelect').value);
+    state.deviceLabel = el('deviceLabelInput').value.trim() || state.deviceLabel;
+
+    localStorage.setItem(STORAGE_KEYS.apiKey, state.apiKey);
+    localStorage.setItem(STORAGE_KEYS.model, state.model);
+    localStorage.setItem(STORAGE_KEYS.deviceLabel, state.deviceLabel);
+
+    updateApiKeyBadge();
+    syncClient.updatePeerMeta({
+      deviceLabel: state.deviceLabel,
+      hasApiKey: hasDirectGemini()
+    });
+
+    el('settingsModalBackdrop').classList.add('hidden');
+    showToast(`設定已儲存（目前模型：${state.model}）`);
+  });
+
+  // Lightbox Close
+  el('btnCloseLightbox').addEventListener('click', () => {
+    el('slideLightboxBackdrop').classList.add('hidden');
+  });
+
+  // Backdrop click & Escape key to close modals
+  for (const backdropId of ['syncModalBackdrop', 'settingsModalBackdrop', 'slideLightboxBackdrop']) {
+    const backdrop = el(backdropId);
+    backdrop.addEventListener('click', (e) => {
+      if (e.target === backdrop) backdrop.classList.add('hidden');
+    });
+  }
+  window.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') {
+      el('syncModalBackdrop').classList.add('hidden');
+      el('settingsModalBackdrop').classList.add('hidden');
+      el('slideLightboxBackdrop').classList.add('hidden');
+    }
+  });
+}
+
+init();

@@ -1,0 +1,17 @@
+{
+  "name": "MedLecture Copilot — 醫學會同步轉寫翻譯與雙機筆記",
+  "short_name": "MedLecture",
+  "description": "醫學會英文演講即時轉寫、台灣醫界慣用繁體中文翻譯、時間軸原音回放與手機筆電雙機同步筆記系統",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#F9F6F0",
+  "theme_color": "#1C5947",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    }
+  ]
+}

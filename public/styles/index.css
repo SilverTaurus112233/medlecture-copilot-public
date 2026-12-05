@@ -124,7 +124,8 @@ body {
   width: 100%;
   max-width: 100%;
   height: 100%;
-  overflow-x: hidden;
+  overflow: hidden;
+  overscroll-behavior: none;
   background-color: var(--bg-canvas);
   background-image: var(--bg-canvas-tint);
   color: var(--text-primary);
@@ -197,13 +198,15 @@ i[data-icon] {
    App Shell & Editorial Masthead Topbar
    ========================================================================== */
 .app-shell {
+  position: fixed;
+  inset: 0;
   display: flex;
   flex-direction: column;
   width: 100%;
   max-width: 100%;
-  height: 100vh;
-  height: 100dvh;
+  height: 100%;
   overflow: hidden;
+  overscroll-behavior: none;
 }
 
 .topbar {
@@ -1697,7 +1700,7 @@ i[data-icon] {
 
 @media (max-width: 640px) {
   .topbar {
-    padding: calc(8px + env(safe-area-inset-top, 0px)) 12px 8px;
+    padding: calc(18px + env(safe-area-inset-top, 0px)) 12px 8px;
     row-gap: 7px;
     column-gap: 6px;
   }
@@ -1772,6 +1775,13 @@ i[data-icon] {
   }
 }
 
+.timeline-stream,
+.rail-pane,
+.companion-panel {
+  overscroll-behavior-y: contain;
+  -webkit-overflow-scrolling: touch;
+}
+
 /* iPadOS & iOS Safari Ergonomics: prevent tap auto-zoom */
 @media (pointer: coarse) {
   .quick-note-input,
@@ -1787,14 +1797,18 @@ i[data-icon] {
    Print / PDF Clinical Handout Mode
    ========================================================================== */
 @media print {
+  html,
   body {
+    height: auto !important;
+    overflow: visible !important;
     background: #ffffff !important;
     background-image: none !important;
     color: #111827 !important;
   }
   .app-shell {
-    height: auto;
-    overflow: visible;
+    position: static !important;
+    height: auto !important;
+    overflow: visible !important;
   }
   .topbar {
     border-top: 2px solid #1c5947;

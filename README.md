@@ -1,36 +1,43 @@
 # MedLecture Copilot — 醫學會同步轉寫翻譯與雙機協同筆記系統
 
-專為台灣臨床醫師與研究人員打造的跨平台 PWA 網頁應用（完美適配 **iPad Pro + iPhone** 及 **Mac + iPhone** 雙機組合），預設內建 **腎臟內科 / 透析醫學 (`nephrology`)** 與多科別醫學詞庫。**僅需單一免費 Google Gemini API Key（免付費醫療專用 STT）**，即可實現：
+專為台灣臨床醫師與研究人員打造的跨平台 PWA 網頁應用（完美適配 **iPad Pro + iPhone** 及 **Mac + iPhone** 雙機組合），採用 **臨床期刊風（Clinical Journal）** 排版與統一線條 SVG 圖示，預設內建 **腎臟內科 / 透析醫學 (`nephrology`)** 與多科別醫學詞庫。**僅需單一免費 Google Gemini API Key（免付費醫療專用 STT）**，即可實現：
 
-- **中英雙向原音聽寫與台灣醫界慣用繁中翻譯**：支援外賓全英演講、台灣座長中文／中英夾雜演講及 Q&A 同場自動切換，強制保留藥名、基因、臨床試驗代號與統計指標（`eGFR`、`UACR`、`OS`、`PFS`、`HR`、`95% CI` 等）原文，絕不硬翻成陸譯。
-- **iPad × iPhone 雙機掃碼即時同步**：iPad 放桌上穩定收音並搭配巧控鍵盤或 Apple Pencil 隨手寫（自動鎖定開始下筆秒數）；iPhone 掃描 QR Code 後作為隨身相機，一鍵拍攝大師投影片秒級嵌入 iPad 時間軸，並由 Gemini Vision 自動讀取圖表數據反向擴充即時辨識詞庫。手機端側邊抽屜亦針對 iPhone 安全區與動態島最佳化，支援一鍵返回時間軸。
-- **點擊時間軸單句回放原音**：隨時重聽關鍵統計數字，不中斷現場進行中的收音。
-- **會後一鍵晨會結構化總結與多格式匯出**：支援匯出 **Markdown (`.md`)**、內嵌投影片圖片的 **Word (`.doc`)**、列印級 **PDF**，以及自動合併整場分段錄音的 **AAC MP4 錄音檔 (`.mp4`)**。
-- **完整場次管理與免費雲端永久同步**：支援演講場次**重新命名**、**單筆刪除**、**一鍵清除空白場次**；搭配 GitHub 私有分支（`session-data`）自動雲端備份，即使在 Render Free 方案休眠重啟或改版部署後，所有歷史演講與投影片皆自動還原且跨裝置同步。
+### 核心功能亮點
+- **臨床期刊風雙主題介面與 iOS / iPadOS PWA 最佳化**：預設溫潤象牙紙感＋深墨綠亮色主題，並提供低眩光深墨炭綠「暗色禮堂護眼模式」一鍵切換；針對 iPhone 動態島／狀態列安全區、鎖定視窗防滾動位移、側邊抽屜一鍵返回時間軸與獨立 PWA「重新整理」鍵深度調校，且重整後會記住您目前的「筆記台／隨身拍」檢視模式。
+- **中英雙向原音聽寫與台灣醫界慣用繁中翻譯**：支援外賓全英演講、台灣座長中文／中英夾雜演講及 Q&A 同場自動切換（適配最新 **Gemini 3.5 Flash-Lite / Gemini 4 Hydrogen** 多模態 API，並針對 iPadOS 多麥克風陣列最佳化收音）；強制保留藥名、基因、臨床試驗代號與統計指標（`eGFR`、`UACR`、`OS`、`PFS`、`HR`、`95% CI` 等）原文，絕不硬翻成陸譯。
+- **卡片內即時編修、行內筆記與批次重譯**：
+  - 每張逐字稿卡片皆支援**點擊秒數回放原音**、**星號重點／待查標記**、**卡片內直接展開新增行內筆記**、**直接編輯修正中英文文字**、**單張重試轉譯**與**刪除卡片**，互動過程一律停留在原閱讀位置不跳頁。
+  - 每張投影片卡片同樣支援**重新解析翻譯**；時間軸上方提供一鍵「**全部重譯**」按鈕，可自動優先批次重試失敗段落與未完成投影片（支援顯示進度與隨時中止）。
+- **iPad × iPhone 雙機掃碼即時同步**：任一裝置收音、另一裝置同步檢視全文與撰寫筆記，並以 `deviceId` 自動去重避免重整殘留重複裝置；iPhone 切至「隨身拍」可單手拍攝大師投影片秒級嵌入時間軸，由 Gemini Vision 自動讀取圖表數據反向擴充即時辨識詞庫。
+- **會後結構化晨會總結、多格式匯出與錄音雲端永久備份**：
+  - 支援匯出 **Markdown (`.md`)**、內嵌投影片圖片的 **Word (`.doc`)**、列印級 **PDF**，以及自動合併整場分段錄音的 **AAC MP4 錄音檔 (`.mp4`)**。
+  - **錄音雲端自動備份＋本機救援雙保險**：停止收音後自動將整場壓縮為單一精巧 `.mp4`（48 kbps，約 22 MB／小時）備份至 `session-data` 分支（預設上限 **500 MB**，超過自動從最舊場次淘汰舊音檔並壓扁分支歷史以真正釋放空間，文字與投影片永久保留）；若伺服器重啟前尚未備份，點擊匯出時亦會自動從錄音裝置的本機 **IndexedDB** 撈回原音片段合併轉成 `.mp4` 並補備份上雲。
+- **完整場次管理與防呆保護**：支援場次**重新命名**、**單筆刪除**、**清空本場**與**一鍵清除空白場次**；所有破壞性操作（清空本場、清除空白場次、刪除場次／卡片／投影片／筆記）皆統一配備站內防呆確認彈窗，杜絕誤觸。
 
 ---
 
 ## 一鍵部署至 Render.com（取得 iPad + iPhone 專用 `https://` 網址）
 
-1. 登入 [Render.com](https://render.com)（可使用 GitHub 帳號登入）。
-2. 點擊右上角 **New +** → **Blueprint**（或 **Web Service**，支援免費 `$0/month` Docker 或 Node 方案），選擇本 GitHub 倉庫 `medlecture-copilot`。
+1. 將本專案 Fork（或匯入）到您自己的**私人（Private）GitHub 倉庫**（強烈建議設為私人，以免演講紀錄外流）。
+2. 登入 [Render.com](https://render.com)（可使用 GitHub 帳號登入），點擊右上角 **New +** → **Web Service**（建議選擇 **Docker** Runtime，內建 `ffmpeg` 支援 `.mp4` 轉檔，適用免費 `$0/month` 方案），連結您的私人 GitHub 倉庫。
 3. 在 **Environment Variables** 新增：
-   - `GEMINI_API_KEY` = 您在 [Google AI Studio](https://aistudio.google.com/apikey) 申請的金鑰
-   - `GITHUB_SYNC_TOKEN`（選填，強烈推薦）= GitHub Fine-grained PAT（只需授予本倉庫 `Contents: Read and write` 權限），設定後會自動將歷史演講場次與投影片同步至獨立的 `session-data` 分支（不會觸發 Render 重建）。
-4. 點擊 **Deploy**，約 1~2 分鐘即可取得專屬 `https://medlecture-xxxx.onrender.com` 網址。
-5. 在 iPad 與 iPhone 的 Safari 開啟該網址（可點「分享 → 加入主畫面」全螢幕使用），在 iPad 點擊「雙機同步」並用 iPhone 掃描 QR Code 即可連動。
+   - `GEMINI_API_KEY` = 您在 [Google AI Studio](https://aistudio.google.dev/apikey) 申請的金鑰
+   - `GITHUB_SYNC_TOKEN`（選填，強烈推薦）= GitHub Fine-grained PAT（僅需授予該私人倉庫 `Contents: Read and write` 權限）
+   - `GITHUB_SYNC_REPO`（使用公開版 Fork 時必填）= `您的帳號/您的私人倉庫名稱`（例如 `yourname/medlecture-copilot`）；設定後會自動將歷史場次、投影片與壓縮 `.mp4` 錄音備份至獨立的 `session-data` 分支（不會觸發 Render 重建）。
+4. 點擊 **Deploy**，約 1～2 分鐘即可取得專屬 `https://medlecture-xxxx.onrender.com` 網址。
+5. 在 iPad 與 iPhone 的 Safari 開啟該網址並「分享 → 加入主畫面」全螢幕使用，點擊「雙機同步」掃碼即可連動。
 
 ---
 
 ## 本機電腦啟動（Mac / Windows / Linux）
 
-需安裝 Node.js 20+：
+需安裝 Node.js 20+（若需匯出 `.mp4` 建議安裝 `ffmpeg`）：
 
 ```bash
 npm install
 cp .env.example .env
 # 編輯 .env 填入 GEMINI_API_KEY（亦可留空，改於網頁右上角設定填入）
-# 若需啟用雲端永久同步，可一併填入 GITHUB_SYNC_TOKEN
+# 若需啟用雲端永久同步，可一併填入 GITHUB_SYNC_TOKEN 與 GITHUB_SYNC_REPO
 node server/index.js
 ```
 

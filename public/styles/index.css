@@ -507,6 +507,8 @@ i[data-icon] {
   display: grid;
   grid-template-columns: minmax(0, 1fr) 388px;
   flex: 1;
+  width: 100%;
+  max-width: 100%;
   min-height: 0;
   overflow: hidden;
 }
@@ -514,6 +516,9 @@ i[data-icon] {
 .timeline-column {
   display: flex;
   flex-direction: column;
+  min-width: 0;
+  width: 100%;
+  max-width: 100%;
   min-height: 0;
   border-right: 1px solid var(--border-subtle);
   background: transparent;
@@ -525,6 +530,9 @@ i[data-icon] {
   justify-content: space-between;
   gap: 12px;
   padding: 8px 22px;
+  min-width: 0;
+  width: 100%;
+  max-width: 100%;
   background: var(--bg-surface);
   border-bottom: 1px solid var(--border-subtle);
   flex-wrap: wrap;
@@ -534,6 +542,8 @@ i[data-icon] {
   display: flex;
   align-items: center;
   gap: 5px;
+  min-width: 0;
+  max-width: 100%;
   overflow-x: auto;
 }
 
@@ -1656,7 +1666,7 @@ i[data-icon] {
     gap: 8px;
   }
   .workspace-grid {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
   .timeline-column {
     border-right: none;
@@ -1681,7 +1691,7 @@ i[data-icon] {
     flex-shrink: 0;
   }
   .slide-card-grid {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
 }
 

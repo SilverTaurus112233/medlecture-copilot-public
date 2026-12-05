@@ -18,20 +18,16 @@ export const RECOMMENDED_GEMINI_MODELS = [
   {
     id: 'gemini-3.8-flash',
     label: 'gemini-3.8-flash（高階推理 Flash 模型）'
-  },
-  {
-    id: 'gemini-2.5-flash-lite',
-    label: 'gemini-2.5-flash-lite（向下相容輕量備援）'
   }
 ];
 
 /**
- * Automatically migrates deprecated Dec 2026 model IDs (gemini-2.5-flash / gemini-2.5-pro)
+ * Automatically migrates deprecated Dec 2026 model IDs (gemini-2.5-flash / gemini-2.5-pro / gemini-2.5-flash-lite)
  * to their official Google AI Studio replacements.
  */
 export function normalizeGeminiModel(modelId) {
   const m = String(modelId || '').trim();
-  if (!m || m === 'gemini-2.5-flash') return 'gemini-3.5-flash-lite';
+  if (!m || m === 'gemini-2.5-flash' || m === 'gemini-2.5-flash-lite') return 'gemini-3.5-flash-lite';
   if (m === 'gemini-2.5-pro') return 'gemini-4-hydrogen';
   return m;
 }
@@ -78,12 +74,12 @@ async function callGemini({
         new Set([
           primaryModel,
           'gemini-3.5-flash-lite',
-          'gemini-4-hydrogen',
-          'gemini-2.5-flash-lite'
+          'gemini-4-hydrogen'
         ])
       )
     : [primaryModel];
 
+  let primaryErr = null;
   let lastErr = null;
 
   for (let mIdx = 0; mIdx < modelChain.length; mIdx++) {
@@ -113,16 +109,19 @@ async function callGemini({
         if (!res.ok) {
           const errPayload = await res.json().catch(() => ({}));
           const msg = errPayload?.error?.message || errPayload?.error || `HTTP ${res.status}`;
+          const errObj = new Error(`${candidateModel}: ${msg}`);
 
           // 404 / model restricted -> immediately try next fallback model
           if (res.status === 404 || /deprecated|not found|not supported|no longer available/i.test(msg)) {
-            lastErr = new Error(`${candidateModel}: ${msg}`);
+            if (mIdx === 0 && !primaryErr) primaryErr = errObj;
+            lastErr = errObj;
             break;
           }
 
           // 429 / 503 transient overload -> brief backoff or fallback model
           if (res.status === 429 || res.status === 503) {
-            lastErr = new Error(`${candidateModel}: ${msg}`);
+            if (mIdx === 0 && !primaryErr) primaryErr = errObj;
+            lastErr = errObj;
             if (attempt === 0) {
               await new Promise((r) => setTimeout(r, 1400));
               continue;
@@ -130,7 +129,7 @@ async function callGemini({
             break;
           }
 
-          throw new Error(msg);
+          throw errObj;
         }
 
         const data = await res.json();
@@ -140,6 +139,7 @@ async function callGemini({
         }
         return { text, usedModel: candidateModel };
       } catch (err) {
+        if (mIdx === 0 && !primaryErr) primaryErr = err;
         lastErr = err;
         if (attempt === 0 && /network|fetch/i.test(err.message)) {
           await new Promise((r) => setTimeout(r, 1200));
@@ -154,7 +154,7 @@ async function callGemini({
     }
   }
 
-  throw lastErr || new Error('Gemini API 呼叫失敗');
+  throw primaryErr || lastErr || new Error('Gemini API 呼叫失敗');
 }
 
 export async function verifyGeminiKey({ apiKey, useServerProxy = false, model = DEFAULT_GEMINI_MODEL }) {
@@ -162,7 +162,7 @@ export async function verifyGeminiKey({ apiKey, useServerProxy = false, model = 
     apiKey,
     useServerProxy,
     model,
-    allowModelFallback: true,
+    allowModelFallback: false,
     body: {
       contents: [{ role: 'user', parts: [{ text: 'Return JSON: {"ok": true}' }] }],
       generationConfig: {

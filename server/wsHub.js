@@ -66,6 +66,7 @@ export class WsHub {
 
     const client = {
       id: crypto.randomUUID(),
+      deviceId: '',
       socket,
       roomCode: null,
       deviceLabel: 'Browser',
@@ -180,6 +181,13 @@ export class WsHub {
   joinRoom(client, roomCode) {
     if (client.roomCode && client.roomCode !== roomCode) {
       this.leaveRoom(client);
+    }
+    if (client.deviceId) {
+      for (const other of Array.from(this.clients)) {
+        if (other !== client && other.deviceId === client.deviceId) {
+          this.disconnectClient(other);
+        }
+      }
     }
     client.roomCode = roomCode;
     if (!this.rooms.has(roomCode)) {

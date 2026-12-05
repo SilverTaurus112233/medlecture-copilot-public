@@ -1,9 +1,27 @@
+function getOrCreateTabDeviceId() {
+  const key = 'medlecture_tab_device_id';
+  try {
+    let id = sessionStorage.getItem(key);
+    if (!id) {
+      id =
+        (typeof crypto !== 'undefined' && crypto.randomUUID
+          ? crypto.randomUUID()
+          : `dev_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`);
+      sessionStorage.setItem(key, id);
+    }
+    return id;
+  } catch {
+    return `dev_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+  }
+}
+
 export class RoomSyncClient {
   constructor({ onEvent, onConnectionChange }) {
     this.onEvent = onEvent;
     this.onConnectionChange = onConnectionChange;
 
     this.ws = null;
+    this.deviceId = getOrCreateTabDeviceId();
     this.roomCode = null;
     this.deviceLabel = '筆電主控台';
     this.deviceRole = 'desktop';
@@ -12,6 +30,12 @@ export class RoomSyncClient {
     this.reconnectTimer = null;
     this.shouldReconnect = true;
     this.initialMeta = null;
+
+    if (typeof window !== 'undefined') {
+      window.addEventListener('pagehide', () => {
+        this.disconnect();
+      });
+    }
   }
 
   connect({ roomCode, deviceLabel, deviceRole, hasApiKey, initialMeta = null }) {
@@ -47,6 +71,7 @@ export class RoomSyncClient {
       this.onConnectionChange?.(true);
       this.send({
         type: 'JOIN_ROOM',
+        deviceId: this.deviceId,
         roomCode: this.roomCode,
         deviceLabel: this.deviceLabel,
         deviceRole: this.deviceRole,
@@ -97,6 +122,7 @@ export class RoomSyncClient {
     if (this.connected) {
       this.send({
         type: 'JOIN_ROOM',
+        deviceId: this.deviceId,
         roomCode: newRoomCode,
         deviceLabel: this.deviceLabel,
         deviceRole: this.deviceRole,

@@ -183,6 +183,7 @@ export function createAppServer() {
       switch (msg.type) {
         case 'JOIN_ROOM': {
           const code = normalizeRoomCode(msg.roomCode) || generateRoomCode();
+          client.deviceId = String(msg.deviceId || '').slice(0, 64);
           client.deviceLabel = String(msg.deviceLabel || '瀏覽器裝置').slice(0, 40);
           client.deviceRole = msg.deviceRole === 'companion' ? 'companion' : 'desktop';
           client.hasApiKey = Boolean(msg.hasApiKey) || Boolean(getServerGeminiKey());

@@ -1874,6 +1874,7 @@ function openSlideLightbox(slide) {
 function setViewMode(mode) {
   state.viewMode = mode === 'companion' ? 'companion' : 'desktop';
   document.documentElement.setAttribute('data-view', state.viewMode);
+  localStorage.setItem(STORAGE_KEYS.viewMode, state.viewMode);
   el('btnViewDesktop').classList.toggle('active', state.viewMode === 'desktop');
   el('btnViewCompanion').classList.toggle('active', state.viewMode === 'companion');
   syncUrlQueryRoom(state.session.roomCode);
@@ -1906,14 +1907,18 @@ function init() {
 
   applyTheme(state.theme);
 
-  // Parse URL params for QR pairing
+  // Parse URL params for QR pairing (never auto-switch away from 筆記台 on reload)
   const params = new URLSearchParams(window.location.search);
   const urlRoom = params.get('room');
   const urlView = params.get('view');
-  const isNarrowMobile = window.innerWidth < 680;
+  const savedView = localStorage.getItem(STORAGE_KEYS.viewMode);
 
-  if (urlView === 'companion' || (!urlView && isNarrowMobile && urlRoom)) {
-    state.viewMode = 'companion';
+  if (urlView === 'companion' || urlView === 'desktop') {
+    state.viewMode = urlView;
+  } else if (savedView === 'companion' || savedView === 'desktop') {
+    state.viewMode = savedView;
+  } else {
+    state.viewMode = 'desktop';
   }
   setViewMode(state.viewMode);
 

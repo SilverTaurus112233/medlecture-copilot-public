@@ -194,7 +194,20 @@ export class LectureAudioEngine {
     this.speechLang = speechLang;
     this.sourceType = sourceType;
 
+    const ua = navigator.userAgent || '';
+    const isAppleMobile =
+      /iPad|iPhone|iPod/i.test(ua) ||
+      (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+
     try {
+      // Create & unlock AudioContext synchronously inside the user gesture BEFORE await getUserMedia.
+      // iPadOS Safari / PWA can mute or suspend AudioContext if created after an async boundary.
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      this.audioCtx = new AudioCtx();
+      if (this.audioCtx.state !== 'running') {
+        this.audioCtx.resume().catch(() => {});
+      }
+
       if (sourceType === 'tab') {
         this.stream = await navigator.mediaDevices.getDisplayMedia({
           video: true,
@@ -209,6 +222,10 @@ export class LectureAudioEngine {
           this.stream = null;
           throw new Error('未偵測到分頁音訊，請在分享視窗勾選「同時分享分頁音訊 (Share tab audio)」');
         }
+      } else if (isAppleMobile) {
+        // On iPadOS / iOS multi-mic arrays, combining echoCancellation:false + noiseSuppression:true + channelCount:1
+        // can cause WebKit CoreAudio to deliver all-zero PCM buffers. Use native default audio constraints.
+        this.stream = await navigator.mediaDevices.getUserMedia({ audio: true });
       } else {
         this.stream = await navigator.mediaDevices.getUserMedia({
           audio: {
@@ -224,16 +241,21 @@ export class LectureAudioEngine {
       this.startedPerfMs = performance.now();
       this.isRecording = true;
 
-      const AudioCtx = window.AudioContext || window.webkitAudioContext;
-      this.audioCtx = new AudioCtx();
-      if (this.audioCtx.state === 'suspended') {
+      if (this.audioCtx.state !== 'running') {
         await this.audioCtx.resume();
       }
+      this.audioCtx.onstatechange = () => {
+        if (this.isRecording && this.audioCtx && this.audioCtx.state !== 'running') {
+          this.audioCtx.resume().catch(() => {});
+        }
+      };
 
       this.sourceNode = this.audioCtx.createMediaStreamSource(this.stream);
-      this.processorNode = this.audioCtx.createScriptProcessor(4096, 1, 1);
+      const inChannels = Math.min(2, Math.max(1, this.sourceNode.channelCount || 1));
+      this.processorNode = this.audioCtx.createScriptProcessor(4096, inChannels, 1);
       this.silentGain = this.audioCtx.createGain();
-      this.silentGain.gain.value = 0;
+      // Non-zero (-100 dB) gain prevents WebKit from pruning/muting the upstream ScriptProcessor graph
+      this.silentGain.gain.value = 0.00001;
 
       this.pcmChunks = [];
       this.chunkStartMs = this.getCurrentElapsedMs();
@@ -241,28 +263,65 @@ export class LectureAudioEngine {
       this.silenceMs = 0;
       this.draftBuffer = '';
       this.interimText = '';
+      this.peakRmsSinceStart = 0;
+      this.zeroSignalWarned = false;
 
       const inSampleRate = this.audioCtx.sampleRate;
+      const voiceThreshold = isAppleMobile ? 0.0028 : 0.0045;
 
       this.processorNode.onaudioprocess = (event) => {
         if (!this.isRecording) return;
-        const input = event.inputBuffer.getChannelData(0);
+        const buf = event.inputBuffer;
+        let input = buf.getChannelData(0);
+        let bestRms = 0;
 
-        let sumSq = 0;
-        for (let i = 0; i < input.length; i++) {
-          sumSq += input[i] * input[i];
+        for (let ch = 0; ch < buf.numberOfChannels; ch++) {
+          const data = buf.getChannelData(ch);
+          let sumSq = 0;
+          for (let i = 0; i < data.length; i++) {
+            sumSq += data[i] * data[i];
+          }
+          const chRms = Math.sqrt(sumSq / data.length);
+          if (chRms >= bestRms) {
+            bestRms = chRms;
+            input = data;
+          }
         }
-        const rms = Math.sqrt(sumSq / input.length);
-        const level = Math.min(1, rms * 8.0);
+
+        const rms = bestRms;
+        if (rms > this.peakRmsSinceStart) {
+          this.peakRmsSinceStart = rms;
+          if (this.zeroSignalWarned && rms > 0.0005 && isAppleMobile) {
+            this.zeroSignalWarned = false;
+            this.onInterim?.(
+              'iPad / iPhone 原音擷取中（講者停頓或每 10 秒自動送交 Gemini 產出雙語時間軸）',
+              this.getCurrentElapsedMs()
+            );
+          }
+        }
+
+        const level = Math.min(1, rms * (isAppleMobile ? 10.0 : 8.0));
         const nowElapsed = this.getCurrentElapsedMs();
         this.onLevel?.(level, nowElapsed);
+
+        if (
+          isAppleMobile &&
+          !this.zeroSignalWarned &&
+          nowElapsed - this.baseElapsedMs >= 5000 &&
+          this.peakRmsSinceStart < 0.0001
+        ) {
+          this.zeroSignalWarned = true;
+          this.onInterim?.(
+            '偵測不到麥克風音量：請確認 iPad 未連到藍牙耳機、未靜音，或於控制中心將「麥克風模式」切回「標準」',
+            nowElapsed
+          );
+        }
 
         const frameDurationMs = (input.length / inSampleRate) * 1000;
         const pcm16 = downsampleBuffer(input, inSampleRate, 16000);
         this.pcmChunks.push(pcm16);
 
-        // Lower threshold (0.0045) for distant lecture hall speakers & iPad desk capture
-        const isVoice = rms > 0.0045;
+        const isVoice = rms > voiceThreshold;
         if (isVoice) {
           this.speechMsInChunk += frameDurationMs;
           this.silenceMs = 0;
@@ -304,20 +363,22 @@ export class LectureAudioEngine {
       // Apple WebKit cannot share the hardware microphone between webkitSpeechRecognition
       // and getUserMedia/AudioContext simultaneously — starting SpeechRecognition mutes AudioContext to 0.0!
       // Only run concurrent Web Speech interim preview on desktop browsers.
-      const ua = navigator.userAgent || '';
-      const isAppleMobile =
-        /iPad|iPhone|iPod/i.test(ua) ||
-        (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
-
       if (sourceType === 'mic' && !isAppleMobile) {
         this.startWebSpeech();
       } else if (isAppleMobile) {
-        this.onInterim?.('🎙️ iPad / iPhone 原音擷取中（講者停頓或每 10 秒自動送交 Gemini 產出雙語時間軸）', this.getCurrentElapsedMs());
+        this.onInterim?.(
+          'iPad / iPhone 原音擷取中（講者停頓或每 10 秒自動送交 Gemini 產出雙語時間軸）',
+          this.getCurrentElapsedMs()
+        );
       }
       await this.acquireWakeLock();
       document.addEventListener('visibilitychange', this.boundVisibility);
     } catch (err) {
       this.isRecording = false;
+      if (this.audioCtx) {
+        this.audioCtx.close().catch(() => {});
+        this.audioCtx = null;
+      }
       this.onError?.(err);
       throw err;
     }

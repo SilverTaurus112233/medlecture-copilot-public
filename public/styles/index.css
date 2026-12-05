@@ -205,7 +205,9 @@ i[data-icon] {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 14px;
+  flex-wrap: wrap;
+  row-gap: 8px;
+  column-gap: 12px;
   padding: calc(9px + env(safe-area-inset-top, 0px)) 20px 9px;
   background: var(--bg-surface);
   border-top: 3px solid var(--accent-teal);
@@ -218,8 +220,8 @@ i[data-icon] {
   display: flex;
   align-items: center;
   gap: 12px;
-  min-width: 0;
-  flex: 1;
+  min-width: 220px;
+  flex: 1 1 240px;
 }
 
 .brand-mark {
@@ -239,6 +241,8 @@ i[data-icon] {
   display: flex;
   align-items: center;
   gap: 8px;
+  flex-wrap: nowrap;
+  overflow: hidden;
 }
 
 .app-title {
@@ -248,6 +252,7 @@ i[data-icon] {
   font-weight: 700;
   letter-spacing: 0.1em;
   text-transform: uppercase;
+  white-space: nowrap;
   color: var(--accent-teal);
 }
 
@@ -255,6 +260,7 @@ i[data-icon] {
   font-size: 0.68rem;
   color: var(--text-muted);
   letter-spacing: 0.03em;
+  white-space: nowrap;
 }
 
 .lecture-title-input {
@@ -1569,10 +1575,13 @@ i[data-icon] {
 /* ==========================================================================
    Responsive Breakpoints & Mobile Drawer
    ========================================================================== */
-@media (max-width: 1140px) {
+@media (max-width: 1360px) {
   .app-journal-tag {
     display: none;
   }
+}
+
+@media (max-width: 1140px) {
   .workspace-grid {
     grid-template-columns: minmax(0, 1fr) 340px;
   }

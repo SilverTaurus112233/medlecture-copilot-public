@@ -587,8 +587,12 @@ async function retranslateAllSegments() {
     .filter((s) => s.hasAudio || s.audioUrl)
     .sort((a, b) => (a.startTimeMs ?? 0) - (b.startTimeMs ?? 0));
 
-  if (!audioSegs.length) {
-    showToast('本場次尚無可重新轉譯的原音段落');
+  const validSlides = [...(state.session.slides || [])]
+    .filter((sl) => Boolean(sl.imageUrl))
+    .sort((a, b) => (a.timestampMs ?? 0) - (b.timestampMs ?? 0));
+
+  if (!audioSegs.length && !validSlides.length) {
+    showToast('本場次尚無可重新轉譯的原音段落或投影片');
     return;
   }
 
@@ -598,11 +602,28 @@ async function retranslateAllSegments() {
       /轉譯失敗|尚未設定 Gemini API Key|正在聆聽大師原音/.test(s.zhTw || '')
   );
 
-  const targets = failedSegs.length > 0 ? failedSegs : audioSegs;
+  const failedSlides = validSlides.filter(
+    (sl) =>
+      sl.analyzing ||
+      !sl.keyPoints?.length ||
+      sl.keyPoints.some((p) => /圖片解析未完成/.test(p || ''))
+  );
+
+  const failedItems = [
+    ...failedSegs.map((seg) => ({ kind: 'segment', ts: seg.startTimeMs ?? 0, seg })),
+    ...failedSlides.map((slide) => ({ kind: 'slide', ts: slide.timestampMs ?? 0, slide }))
+  ].sort((a, b) => a.ts - b.ts);
+
+  const allItems = [
+    ...audioSegs.map((seg) => ({ kind: 'segment', ts: seg.startTimeMs ?? 0, seg })),
+    ...validSlides.map((slide) => ({ kind: 'slide', ts: slide.timestampMs ?? 0, slide }))
+  ].sort((a, b) => a.ts - b.ts);
+
+  const targets = failedItems.length > 0 ? failedItems : allItems;
   const promptMsg =
-    failedSegs.length > 0
-      ? `偵測到 ${failedSegs.length} 個失敗／待完成段落（全場共 ${audioSegs.length} 段有原音）。\n\n是否依序使用目前模型（${state.model}）批次重新轉譯這 ${failedSegs.length} 個段落？`
-      : `本場次共有 ${audioSegs.length} 個原音段落。\n\n確定要全部使用目前模型（${state.model}）與最新醫學詞庫重新轉譯嗎？`;
+    failedItems.length > 0
+      ? `偵測到 ${failedSegs.length} 個失敗段落、${failedSlides.length} 張未完成投影片（共 ${failedItems.length} 項）。\n\n是否依序使用目前模型（${state.model}）批次重新轉譯？`
+      : `本場次共有 ${audioSegs.length} 個原音段落、${validSlides.length} 張投影片。\n\n確定要全部使用目前模型（${state.model}）與最新醫學詞庫重新轉譯嗎？`;
 
   if (!window.confirm(promptMsg)) return;
 
@@ -616,11 +637,14 @@ async function retranslateAllSegments() {
   try {
     for (let i = 0; i < targets.length; i++) {
       if (state.batchRetranslateAbort) break;
-      const seg = targets[i];
+      const item = targets[i];
       if (btn) {
         btn.innerHTML = `${icon('loader', 'icon-sm icon-spin')}<span>重譯中 (${i + 1}/${targets.length}) · 停止</span>`;
       }
-      const ok = await retranslateSegment(seg, { silent: true });
+      const ok =
+        item.kind === 'slide'
+          ? await reanalyzeSlide(item.slide, { silent: true })
+          : await retranslateSegment(item.seg, { silent: true });
       if (ok) okCount++;
       else failCount++;
 
@@ -630,11 +654,11 @@ async function retranslateAllSegments() {
     }
 
     if (state.batchRetranslateAbort) {
-      showToast(`已停止批次重譯（已完成 ${okCount} 段，失敗 ${failCount} 段）`);
+      showToast(`已停止批次重譯（已完成 ${okCount} 項，失敗 ${failCount} 項）`);
     } else if (failCount === 0) {
-      showToast(`批次重新轉譯完成，共成功 ${okCount} 段`);
+      showToast(`批次重新轉譯完成，共成功 ${okCount} 項`);
     } else {
-      showToast(`批次重譯結束：成功 ${okCount} 段，失敗 ${failCount} 段（可確認 API 額度後再試）`, 4800);
+      showToast(`批次重譯結束：成功 ${okCount} 項，失敗 ${failCount} 項（可確認 API 額度後再試）`, 4800);
     }
   } finally {
     state.batchRetranslating = false;
@@ -727,6 +751,7 @@ async function executeLocalSlideGemini({
     if (vision.extractedTerms?.length) {
       showToast(`已解析投影片並將 ${vision.extractedTerms.length} 個醫學詞彙補入即時辨識庫`);
     }
+    return true;
   } catch (err) {
     syncClient.send({
       type: 'SLIDE_UPSERT',
@@ -734,11 +759,13 @@ async function executeLocalSlideGemini({
         id: slideId,
         timestampMs,
         imageUrl,
+        mimeType,
         title: '演講投影片（點擊可放大檢視）',
         keyPoints: [`Gemini 圖片解析未完成：${err.message}`],
         analyzing: false
       }
     });
+    return false;
   }
 }
 
@@ -754,6 +781,60 @@ async function runDelegatedSlideVision({ slideId, imageUrl, mimeType, timestampM
     });
   } catch (err) {
     console.error('Delegated slide AI error:', err);
+  }
+}
+
+async function reanalyzeSlide(slide, { silent = false } = {}) {
+  if (!hasDirectGemini()) {
+    if (!silent) {
+      openSettingsModal();
+      showToast('請先填入 Google Gemini API Key');
+    }
+    return false;
+  }
+  if (!slide?.imageUrl) {
+    if (!silent) showToast('找不到此投影片的圖片檔案');
+    return false;
+  }
+  try {
+    if (!silent) {
+      showToast(`正在使用 ${state.model} 重新解析 [${formatTimestamp(slide.timestampMs)}] 投影片...`);
+    }
+    slide.analyzing = true;
+    renderTimeline();
+
+    let base64Image = null;
+    let mimeType = slide.mimeType || 'image/jpeg';
+    if (slide.imageUrl.startsWith('data:')) {
+      const m = slide.imageUrl.match(/^data:([^;]+);base64,(.+)$/);
+      if (m) {
+        mimeType = m[1];
+        base64Image = m[2];
+      }
+    } else {
+      const res = await urlToBase64(slide.imageUrl);
+      base64Image = res.base64;
+      if (res.mimeType) mimeType = res.mimeType;
+    }
+    if (!base64Image) {
+      slide.analyzing = false;
+      renderTimeline();
+      if (!silent) showToast('無法讀取投影片圖片資料');
+      return false;
+    }
+
+    return await executeLocalSlideGemini({
+      slideId: slide.id,
+      timestampMs: slide.timestampMs,
+      base64Image,
+      mimeType,
+      imageUrl: slide.imageUrl
+    });
+  } catch (err) {
+    slide.analyzing = false;
+    renderTimeline();
+    if (!silent) showToast(`投影片重新解析失敗：${err.message}`);
+    return false;
   }
 }
 
@@ -1298,11 +1379,34 @@ function createSlideCardEl(slide) {
           }
         </div>
       </div>
+      <div class="segment-footer">
+        <span class="segment-source-meta">
+          ${slide.authorDevice ? `拍攝來源：${escapeHtml(slide.authorDevice)}` : ''}
+        </span>
+        <div class="segment-footer-actions">
+          <button
+            type="button"
+            class="btn btn-sm btn-subtle btn-reanalyze-slide"
+            ${slide.analyzing ? 'disabled' : ''}
+            title="用目前選擇的 Gemini 模型與最新詞庫重新解析並翻譯此張投影片"
+          >
+            ${
+              slide.analyzing
+                ? `${icon('loader', 'icon-sm icon-spin')}<span>解析中...</span>`
+                : `${icon('refresh', 'icon-sm')}<span>重試轉譯</span>`
+            }
+          </button>
+        </div>
+      </div>
     </div>
   `;
 
   article.querySelector('.slide-thumb-btn')?.addEventListener('click', () => {
     openSlideLightbox(slide);
+  });
+
+  article.querySelector('.btn-reanalyze-slide')?.addEventListener('click', () => {
+    reanalyzeSlide(slide);
   });
 
   article.querySelector('.btn-del-slide')?.addEventListener('click', () => {

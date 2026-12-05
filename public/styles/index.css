@@ -840,8 +840,58 @@ i[data-icon] {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
   gap: 8px;
-  margin-top: 2px;
+  margin-top: 4px;
+}
+
+.segment-footer-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.btn-delete-seg:hover:not(:disabled) {
+  color: var(--accent-coral);
+  border-color: var(--accent-coral-border);
+  background: var(--accent-coral-soft);
+}
+
+.icon-flag-btn.active-tool {
+  color: var(--accent-teal);
+  background: var(--accent-teal-soft);
+  border-color: var(--accent-teal-border);
+}
+
+.seg-inline-editor,
+.seg-inline-note-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  margin-top: 4px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-elevated);
+  border: 1px solid var(--accent-teal-border);
+}
+
+.seg-inline-note-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.seg-inline-note-row .quick-note-input {
+  flex: 1 1 180px;
+}
+
+.seg-inline-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
 }
 
 .segment-source-meta {

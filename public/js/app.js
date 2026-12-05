@@ -47,6 +47,10 @@ const state = {
   showEnglish: true,
   autoScroll: true,
   playingSegmentId: null,
+  activeEditSegmentId: null,
+  editDraft: null,
+  activeNoteSegmentId: null,
+  noteDraft: null,
   noteLockedMs: null,
   demoRunning: false,
   peers: [],
@@ -882,7 +886,7 @@ function renderTimeline() {
     }
   }
 
-  if (state.autoScroll) {
+  if (state.autoScroll && !state.activeEditSegmentId && !state.activeNoteSegmentId) {
     stream.scrollTop = stream.scrollHeight;
   }
 }
@@ -892,6 +896,9 @@ function createSegmentCardEl(seg, segNotes) {
   article.className = `timeline-item${seg.starred ? ' is-starred' : ''}${seg.questionFlag ? ' is-question' : ''}`;
 
   const isPlaying = state.playingSegmentId === seg.id;
+  const isEditing = state.activeEditSegmentId === seg.id;
+  const isNoting = state.activeNoteSegmentId === seg.id;
+
   const replayLabel = isPlaying
     ? `${icon('volume', 'icon-sm')}<span>播放中</span>`
     : `${icon('play', 'icon-sm')}<span>${formatTimestamp(seg.startTimeMs)}</span>`;
@@ -917,6 +924,58 @@ function createSegmentCardEl(seg, segNotes) {
     })
     .join('');
 
+  const draftZh = isEditing ? (state.editDraft?.zhTw ?? seg.zhTw ?? '') : '';
+  const draftEn = isEditing ? (state.editDraft?.english ?? seg.english ?? '') : '';
+  const draftNoteText = isNoting ? (state.noteDraft?.text ?? '') : '';
+  const draftNoteTag = isNoting ? (state.noteDraft?.tag ?? 'note') : 'note';
+
+  const bodyContentHtml = isEditing
+    ? `
+      <form class="seg-inline-editor">
+        <div class="field-group">
+          <label class="field-label">繁體中文翻譯</label>
+          <textarea class="textarea-input seg-edit-zh" rows="3">${escapeHtml(draftZh)}</textarea>
+        </div>
+        <div class="field-group">
+          <label class="field-label">英文原文</label>
+          <textarea class="textarea-input seg-edit-en" rows="2">${escapeHtml(draftEn)}</textarea>
+        </div>
+        <div class="seg-inline-actions">
+          <button type="button" class="btn btn-sm btn-subtle btn-cancel-edit">取消</button>
+          <button type="submit" class="btn btn-sm btn-primary">${icon('check', 'icon-sm')}<span>儲存修改</span></button>
+        </div>
+      </form>
+    `
+    : `
+      <p class="en-transcript">${escapeHtml(seg.english)}</p>
+      <p class="zh-translation${seg.pendingAi ? ' is-pending' : ''}">
+        ${formatZhWithTerms(seg.zhTw, seg.preservedTerms)}
+      </p>
+    `;
+
+  const inlineNoteBoxHtml = isNoting
+    ? `
+      <form class="seg-inline-note-box">
+        <div class="seg-inline-note-row">
+          <select class="note-tag-select seg-note-tag" aria-label="筆記類型">
+            <option value="note"${draftNoteTag === 'note' ? ' selected' : ''}>一般筆記</option>
+            <option value="pearl"${draftNoteTag === 'pearl' ? ' selected' : ''}>臨床重點</option>
+            <option value="question"${draftNoteTag === 'question' ? ' selected' : ''}>待查問題</option>
+          </select>
+          <input
+            type="text"
+            class="quick-note-input seg-note-input"
+            value="${escapeHtml(draftNoteText)}"
+            placeholder="為 [${formatTimestamp(seg.startTimeMs)}] 新增行內筆記..."
+            autocomplete="off"
+          />
+          <button type="submit" class="btn btn-sm btn-primary">${icon('pin', 'icon-sm')}<span>釘選</span></button>
+          <button type="button" class="btn btn-sm btn-subtle btn-cancel-note">取消</button>
+        </div>
+      </form>
+    `
+    : '';
+
   article.innerHTML = `
     <div class="ts-column">
       <button
@@ -930,25 +989,29 @@ function createSegmentCardEl(seg, segNotes) {
       <div class="seg-QuickFlags">
         <button type="button" class="icon-flag-btn btn-star${seg.starred ? ' active-star' : ''}" title="標記為臨床重點 (Clinical Pearl)">${icon('star', 'icon-sm')}</button>
         <button type="button" class="icon-flag-btn btn-qflag${seg.questionFlag ? ' active-question' : ''}" title="標記為待查證問題">${icon('question', 'icon-sm')}</button>
-        <button type="button" class="icon-flag-btn btn-add-seg-note" title="在此段落新增行內筆記">${icon('note', 'icon-sm')}</button>
+        <button type="button" class="icon-flag-btn btn-add-seg-note${isNoting ? ' active-tool' : ''}" title="在此段落內直接新增筆記">${icon('messagePlus', 'icon-sm')}</button>
       </div>
     </div>
     <div class="item-body">
-      <p class="en-transcript">${escapeHtml(seg.english)}</p>
-      <p class="zh-translation${seg.pendingAi ? ' is-pending' : ''}">
-        ${formatZhWithTerms(seg.zhTw, seg.preservedTerms)}
-      </p>
+      ${bodyContentHtml}
       ${segNotes.length ? `<div class="segment-notes-list">${notesMarkup}</div>` : ''}
+      ${inlineNoteBoxHtml}
       <div class="segment-footer">
         <span class="segment-source-meta">
           ${seg.recordedBy ? `收音來源：${escapeHtml(seg.recordedBy)}` : ''}
         </span>
-        <div style="display:flex;gap:6px;">
+        <div class="segment-footer-actions">
+          <button type="button" class="btn btn-sm btn-subtle btn-edit-seg" title="編輯修正此段中英文逐字稿">
+            ${icon('edit', 'icon-sm')}<span>${isEditing ? '結束編輯' : '編輯'}</span>
+          </button>
           ${
             seg.hasAudio
               ? `<button type="button" class="btn btn-sm btn-subtle btn-retranslate" title="用最新醫學詞庫請 Gemini 重新聽原音翻譯">${icon('refresh', 'icon-sm')}<span>重試轉譯</span></button>`
               : ''
           }
+          <button type="button" class="btn btn-sm btn-subtle btn-delete-seg" title="刪除此逐字稿卡片">
+            ${icon('trash', 'icon-sm')}<span>刪除</span>
+          </button>
         </div>
       </div>
     </div>
@@ -978,15 +1041,115 @@ function createSegmentCardEl(seg, segNotes) {
   });
 
   article.querySelector('.btn-add-seg-note')?.addEventListener('click', () => {
-    state.noteLockedMs = seg.startTimeMs;
-    el('lockedTimeBadge').textContent = `@${formatTimestamp(seg.startTimeMs)}`;
-    const input = el('quickNoteInput');
-    input.dataset.targetSegmentId = seg.id;
-    input.focus();
+    if (state.activeNoteSegmentId === seg.id) {
+      state.activeNoteSegmentId = null;
+      state.noteDraft = null;
+    } else {
+      state.activeNoteSegmentId = seg.id;
+      state.noteDraft = { text: '', tag: 'note' };
+    }
+    renderTimeline();
+    requestAnimationFrame(() => {
+      document.querySelector('.seg-note-input')?.focus();
+    });
   });
+
+  article.querySelector('.btn-edit-seg')?.addEventListener('click', () => {
+    if (state.activeEditSegmentId === seg.id) {
+      state.activeEditSegmentId = null;
+      state.editDraft = null;
+    } else {
+      state.activeEditSegmentId = seg.id;
+      state.editDraft = { zhTw: seg.zhTw || '', english: seg.english || '' };
+    }
+    renderTimeline();
+    requestAnimationFrame(() => {
+      document.querySelector('.seg-edit-zh')?.focus();
+    });
+  });
+
+  const editForm = article.querySelector('.seg-inline-editor');
+  if (editForm) {
+    const zhEl = editForm.querySelector('.seg-edit-zh');
+    const enEl = editForm.querySelector('.seg-edit-en');
+    zhEl?.addEventListener('input', () => {
+      state.editDraft = { zhTw: zhEl.value, english: enEl?.value || '' };
+    });
+    enEl?.addEventListener('input', () => {
+      state.editDraft = { zhTw: zhEl?.value || '', english: enEl.value };
+    });
+    editForm.querySelector('.btn-cancel-edit')?.addEventListener('click', () => {
+      state.activeEditSegmentId = null;
+      state.editDraft = null;
+      renderTimeline();
+    });
+    editForm.addEventListener('submit', (e) => {
+      e.preventDefault();
+      seg.zhTw = (zhEl?.value || '').trim();
+      seg.english = (enEl?.value || '').trim();
+      seg.pendingAi = false;
+      state.activeEditSegmentId = null;
+      state.editDraft = null;
+      syncClient.send({ type: 'SEGMENT_UPSERT', segment: seg });
+      renderTimeline();
+      renderCompanionFeed();
+      showToast('已更新段落文字');
+    });
+  }
+
+  const noteForm = article.querySelector('.seg-inline-note-box');
+  if (noteForm) {
+    const tagEl = noteForm.querySelector('.seg-note-tag');
+    const inputEl = noteForm.querySelector('.seg-note-input');
+    tagEl?.addEventListener('change', () => {
+      state.noteDraft = { text: inputEl?.value || '', tag: tagEl.value };
+    });
+    inputEl?.addEventListener('input', () => {
+      state.noteDraft = { text: inputEl.value, tag: tagEl?.value || 'note' };
+    });
+    noteForm.querySelector('.btn-cancel-note')?.addEventListener('click', () => {
+      state.activeNoteSegmentId = null;
+      state.noteDraft = null;
+      renderTimeline();
+    });
+    noteForm.addEventListener('submit', (e) => {
+      e.preventDefault();
+      const text = (inputEl?.value || '').trim();
+      if (!text) return;
+      const tag = tagEl?.value || 'note';
+      state.activeNoteSegmentId = null;
+      state.noteDraft = null;
+      addTimestampedNote({
+        text,
+        tag,
+        explicitTimestampMs: seg.startTimeMs,
+        segmentId: seg.id
+      });
+      showToast(`已於 [${formatTimestamp(seg.startTimeMs)}] 新增行內筆記`);
+    });
+  }
 
   article.querySelector('.btn-retranslate')?.addEventListener('click', () => {
     retranslateSegment(seg);
+  });
+
+  article.querySelector('.btn-delete-seg')?.addEventListener('click', () => {
+    if (!window.confirm(`確定要刪除 [${formatTimestamp(seg.startTimeMs)}] 這張逐字稿卡片嗎？`)) {
+      return;
+    }
+    if (state.activeEditSegmentId === seg.id) {
+      state.activeEditSegmentId = null;
+      state.editDraft = null;
+    }
+    if (state.activeNoteSegmentId === seg.id) {
+      state.activeNoteSegmentId = null;
+      state.noteDraft = null;
+    }
+    state.session.segments = state.session.segments.filter((s) => s.id !== seg.id);
+    syncClient.send({ type: 'SEGMENT_DELETE', segmentId: seg.id });
+    renderTimeline();
+    renderCompanionFeed();
+    showToast('已刪除段落卡片');
   });
 
   article.querySelectorAll('.btn-del-note').forEach((btn) => {

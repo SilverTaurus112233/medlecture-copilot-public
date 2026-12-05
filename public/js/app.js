@@ -276,7 +276,7 @@ const syncClient = new RoomSyncClient({
             state.session.keywords = msg.keywords;
             renderKeywordCloud();
           }
-          renderTimeline({ preserveScroll: isExisting || state.batchRetranslating });
+          renderTimeline({ scrollToBottom: !isExisting && !state.batchRetranslating });
           renderCompanionFeed();
         }
         break;
@@ -284,15 +284,16 @@ const syncClient = new RoomSyncClient({
 
       case 'SEGMENT_DELETE': {
         state.session.segments = state.session.segments.filter((s) => s.id !== msg.segmentId);
-        renderTimeline({ preserveScroll: true });
+        renderTimeline();
         renderCompanionFeed();
         break;
       }
 
       case 'NOTE_UPSERT': {
         if (msg.note) {
+          const isExisting = state.session.notes.some((n) => n.id === msg.note.id);
           upsertLocalList(state.session.notes, msg.note, 'timestampMs');
-          renderTimeline();
+          renderTimeline({ scrollToBottom: !isExisting && !msg.note.segmentId });
           renderCompanionFeed();
         }
         break;
@@ -306,6 +307,7 @@ const syncClient = new RoomSyncClient({
 
       case 'SLIDE_UPSERT': {
         if (msg.slide) {
+          const isExisting = state.session.slides.some((s) => s.id === msg.slide.id);
           upsertLocalList(state.session.slides, msg.slide, 'timestampMs');
           if (Array.isArray(msg.slideExtractedTerms)) {
             state.session.slideExtractedTerms = msg.slideExtractedTerms;
@@ -314,7 +316,7 @@ const syncClient = new RoomSyncClient({
             state.session.keywords = msg.keywords;
             renderKeywordCloud();
           }
-          renderTimeline();
+          renderTimeline({ scrollToBottom: !isExisting });
           renderCompanionFeed();
         }
         break;
@@ -884,7 +886,7 @@ function renderKeywordCloud() {
   }
 }
 
-function renderTimeline({ preserveScroll = false } = {}) {
+function renderTimeline({ scrollToBottom = false } = {}) {
   const stream = el('timelineStream');
   const prevScrollTop = stream.scrollTop;
   stream.classList.toggle('hide-english', !state.showEnglish);
@@ -969,18 +971,19 @@ function renderTimeline({ preserveScroll = false } = {}) {
     }
   }
 
-  const shouldKeepPos =
-    preserveScroll ||
-    state.batchRetranslating ||
-    Boolean(state.activeEditSegmentId) ||
-    Boolean(state.activeNoteSegmentId);
+  const canAutoScroll =
+    scrollToBottom &&
+    state.autoScroll &&
+    !state.batchRetranslating &&
+    !state.activeEditSegmentId &&
+    !state.activeNoteSegmentId;
 
-  if (shouldKeepPos) {
+  if (canAutoScroll) {
+    stream.scrollTop = stream.scrollHeight;
+  } else {
     stream.style.scrollBehavior = 'auto';
     stream.scrollTop = prevScrollTop;
     stream.style.scrollBehavior = '';
-  } else if (state.autoScroll) {
-    stream.scrollTop = stream.scrollHeight;
   }
 }
 

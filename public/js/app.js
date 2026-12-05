@@ -461,7 +461,7 @@ async function executeLocalAudioGemini({
 
     if (!result.isSpeech || (!result.english?.trim() && !result.zhTw?.trim())) {
       syncClient.send({ type: 'SEGMENT_DELETE', segmentId });
-      return;
+      return true;
     }
 
     const existing = state.session.segments.find((s) => s.id === segmentId) || {};
@@ -483,6 +483,7 @@ async function executeLocalAudioGemini({
       segment: finalSeg,
       newKeywords: result.newKeywords || []
     });
+    return true;
   } catch (err) {
     const existing = state.session.segments.find((s) => s.id === segmentId) || {};
     syncClient.send({
@@ -496,6 +497,7 @@ async function executeLocalAudioGemini({
         pendingAi: false
       }
     });
+    return false;
   }
 }
 
@@ -521,14 +523,18 @@ async function runDelegatedAudioTranscription({
   }
 }
 
-async function retranslateSegment(segment) {
+async function retranslateSegment(segment, { silent = false } = {}) {
   if (!hasDirectGemini()) {
-    openSettingsModal();
-    showToast('請先填入 Google Gemini API Key');
-    return;
+    if (!silent) {
+      openSettingsModal();
+      showToast('請先填入 Google Gemini API Key');
+    }
+    return false;
   }
   try {
-    showToast(`正在重新以 Gemini 聆聽 [${formatTimestamp(segment.startTimeMs)}] 原音...`);
+    if (!silent) {
+      showToast(`正在重新以 Gemini 聆聽 [${formatTimestamp(segment.startTimeMs)}] 原音...`);
+    }
     let base64Wav = null;
     const localBlob = await getLocalAudioBlob(segment.id);
     if (localBlob) {
@@ -543,10 +549,10 @@ async function retranslateSegment(segment) {
       base64Wav = res.base64;
     }
     if (!base64Wav) {
-      showToast('找不到此段落的原音檔');
-      return;
+      if (!silent) showToast('找不到此段落的原音檔');
+      return false;
     }
-    await executeLocalAudioGemini({
+    return await executeLocalAudioGemini({
       segmentId: segment.id,
       startTimeMs: segment.startTimeMs,
       endTimeMs: segment.endTimeMs,
@@ -555,7 +561,82 @@ async function retranslateSegment(segment) {
       draftHint: segment.english
     });
   } catch (err) {
-    showToast(`重新轉譯失敗：${err.message}`);
+    if (!silent) showToast(`重新轉譯失敗：${err.message}`);
+    return false;
+  }
+}
+
+async function retranslateAllSegments() {
+  const btn = el('btnRetranslateAll');
+  if (state.batchRetranslating) {
+    state.batchRetranslateAbort = true;
+    showToast('正在停止批次重新轉譯...');
+    return;
+  }
+
+  if (!hasDirectGemini()) {
+    openSettingsModal();
+    showToast('請先填入 Google Gemini API Key');
+    return;
+  }
+
+  const audioSegs = [...(state.session.segments || [])]
+    .filter((s) => s.hasAudio || s.audioUrl)
+    .sort((a, b) => (a.startTimeMs ?? 0) - (b.startTimeMs ?? 0));
+
+  if (!audioSegs.length) {
+    showToast('本場次尚無可重新轉譯的原音段落');
+    return;
+  }
+
+  const failedSegs = audioSegs.filter(
+    (s) =>
+      s.pendingAi ||
+      /轉譯失敗|尚未設定 Gemini API Key|正在聆聽大師原音/.test(s.zhTw || '')
+  );
+
+  const targets = failedSegs.length > 0 ? failedSegs : audioSegs;
+  const promptMsg =
+    failedSegs.length > 0
+      ? `偵測到 ${failedSegs.length} 個失敗／待完成段落（全場共 ${audioSegs.length} 段有原音）。\n\n是否依序使用目前模型（${state.model}）批次重新轉譯這 ${failedSegs.length} 個段落？`
+      : `本場次共有 ${audioSegs.length} 個原音段落。\n\n確定要全部使用目前模型（${state.model}）與最新醫學詞庫重新轉譯嗎？`;
+
+  if (!window.confirm(promptMsg)) return;
+
+  state.batchRetranslating = true;
+  state.batchRetranslateAbort = false;
+  const origHtml = btn ? btn.innerHTML : '';
+
+  let okCount = 0;
+  let failCount = 0;
+
+  try {
+    for (let i = 0; i < targets.length; i++) {
+      if (state.batchRetranslateAbort) break;
+      const seg = targets[i];
+      if (btn) {
+        btn.innerHTML = `${icon('loader', 'icon-sm icon-spin')}<span>重譯中 (${i + 1}/${targets.length}) · 停止</span>`;
+      }
+      const ok = await retranslateSegment(seg, { silent: true });
+      if (ok) okCount++;
+      else failCount++;
+
+      if (i < targets.length - 1 && !state.batchRetranslateAbort) {
+        await new Promise((r) => setTimeout(r, 450));
+      }
+    }
+
+    if (state.batchRetranslateAbort) {
+      showToast(`已停止批次重譯（已完成 ${okCount} 段，失敗 ${failCount} 段）`);
+    } else if (failCount === 0) {
+      showToast(`批次重新轉譯完成，共成功 ${okCount} 段`);
+    } else {
+      showToast(`批次重譯結束：成功 ${okCount} 段，失敗 ${failCount} 段（可確認 API 額度後再試）`, 4800);
+    }
+  } finally {
+    state.batchRetranslating = false;
+    state.batchRetranslateAbort = false;
+    if (btn) btn.innerHTML = origHtml;
   }
 }
 
@@ -1875,6 +1956,8 @@ function init() {
   el('chkAutoScroll').addEventListener('change', (e) => {
     state.autoScroll = e.target.checked;
   });
+
+  el('btnRetranslateAll')?.addEventListener('click', retranslateAllSegments);
 
   // Quick Note Input with Start-of-Typing Timestamp Lock!
   const quickInput = el('quickNoteInput');

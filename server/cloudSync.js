@@ -144,6 +144,222 @@ export function queueSlideUpload(roomCode, filename, buffer) {
   );
 }
 
+const MAX_CLOUD_AUDIO_BYTES = Number(process.env.CLOUD_AUDIO_MAX_BYTES) || 500 * 1024 * 1024; // 500 MB
+const MAX_SINGLE_AUDIO_BYTES = 90 * 1024 * 1024; // Stay safely under GitHub's 100 MB single-file limit
+
+async function ghRequestRaw(endpoint) {
+  const cfg = getConfig();
+  if (!cfg.enabled) return null;
+  const url = `https://api.github.com/repos/${cfg.repo}/${endpoint}`;
+  return fetch(url, {
+    method: 'GET',
+    headers: {
+      Authorization: `Bearer ${cfg.token}`,
+      Accept: 'application/vnd.github.raw+json',
+      'X-GitHub-Api-Version': '2022-11-28',
+      'User-Agent': 'MedLecture-Copilot-CloudSync'
+    }
+  });
+}
+
+async function getBranchHeadAndTree() {
+  const cfg = getConfig();
+  const refRes = await ghRequest(`git/ref/heads/${encodeURIComponent(cfg.branch)}`);
+  if (!refRes || !refRes.ok) {
+    throw new Error(`Cannot read ref heads/${cfg.branch} (${refRes?.status})`);
+  }
+  const refJson = await refRes.json();
+  const headSha = refJson?.object?.sha;
+  const commitRes = await ghRequest(`git/commits/${headSha}`);
+  if (!commitRes || !commitRes.ok) {
+    throw new Error(`Cannot read commit ${headSha} (${commitRes?.status})`);
+  }
+  const commitJson = await commitRes.json();
+  const treeSha = commitJson?.tree?.sha;
+  const treeRes = await ghRequest(`git/trees/${treeSha}?recursive=1`);
+  if (!treeRes || !treeRes.ok) {
+    throw new Error(`Cannot read tree ${treeSha} (${treeRes?.status})`);
+  }
+  const treeJson = await treeRes.json();
+  const blobs = (treeJson?.tree || []).filter((item) => item.type === 'blob');
+  return { cfg, headSha, treeSha, blobs };
+}
+
+async function createGitBlob(buffer) {
+  const res = await ghRequest('git/blobs', {
+    method: 'POST',
+    body: {
+      content: buffer.toString('base64'),
+      encoding: 'base64'
+    }
+  });
+  if (!res || !res.ok) {
+    const errText = res ? await res.text().catch(() => '') : 'disabled';
+    throw new Error(`POST git/blobs failed (${res?.status}): ${errText.slice(0, 180)}`);
+  }
+  const json = await res.json();
+  return json.sha;
+}
+
+async function readAudioIndexFromBlobs(blobs) {
+  const idxEntry = blobs.find((b) => b.path === 'audio/index.json');
+  if (!idxEntry) return {};
+  try {
+    const res = await ghRequestRaw(`git/blobs/${idxEntry.sha}`);
+    if (!res || !res.ok) return {};
+    const parsed = await res.json();
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+async function commitFullTreeAndUpdateRef({ cfg, headSha, treeEntries, message, squash = false }) {
+  const treeRes = await ghRequest('git/trees', {
+    method: 'POST',
+    body: {
+      tree: treeEntries.map((b) => ({
+        path: b.path,
+        mode: b.mode || '100644',
+        type: 'blob',
+        sha: b.sha
+      }))
+    }
+  });
+  if (!treeRes || !treeRes.ok) {
+    const errText = treeRes ? await treeRes.text().catch(() => '') : 'disabled';
+    throw new Error(`POST git/trees failed (${treeRes?.status}): ${errText.slice(0, 180)}`);
+  }
+  const newTree = await treeRes.json();
+
+  const commitRes = await ghRequest('git/commits', {
+    method: 'POST',
+    body: {
+      message,
+      tree: newTree.sha,
+      parents: squash ? [] : [headSha]
+    }
+  });
+  if (!commitRes || !commitRes.ok) {
+    const errText = commitRes ? await commitRes.text().catch(() => '') : 'disabled';
+    throw new Error(`POST git/commits failed (${commitRes?.status}): ${errText.slice(0, 180)}`);
+  }
+  const newCommit = await commitRes.json();
+
+  const patchRes = await ghRequest(`git/refs/heads/${encodeURIComponent(cfg.branch)}`, {
+    method: 'PATCH',
+    body: {
+      sha: newCommit.sha,
+      force: Boolean(squash)
+    }
+  });
+  if (!patchRes || !patchRes.ok) {
+    const errText = patchRes ? await patchRes.text().catch(() => '') : 'disabled';
+    throw new Error(`PATCH ref failed (${patchRes?.status}): ${errText.slice(0, 180)}`);
+  }
+  return newCommit.sha;
+}
+
+export function queueSessionMp4Upload(roomCode, mp4Buffer) {
+  if (!isCloudSyncEnabled() || !mp4Buffer?.length) return;
+  if (mp4Buffer.length > MAX_SINGLE_AUDIO_BYTES) {
+    console.warn(
+      `[CloudSync] Skipping audio backup for ${roomCode}: ${(mp4Buffer.length / 1024 / 1024).toFixed(1)} MB exceeds 90 MB limit`
+    );
+    return;
+  }
+
+  enqueuePathOp('__audio_git__', async () => {
+    const { cfg, headSha, blobs } = await getBranchHeadAndTree();
+    const audioIndex = await readAudioIndexFromBlobs(blobs);
+    const targetPath = `audio/${roomCode}.mp4`;
+
+    const mp4Sha = await createGitBlob(mp4Buffer);
+    const nowIso = new Date().toISOString();
+    audioIndex[roomCode] = { size: mp4Buffer.length, updatedAt: nowIso };
+
+    // Merge new MP4 into blob list
+    let nextBlobs = blobs.filter((b) => b.path !== targetPath && b.path !== 'audio/index.json');
+    nextBlobs.push({ path: targetPath, mode: '100644', sha: mp4Sha, size: mp4Buffer.length });
+
+    // Calculate total audio bytes and evict oldest MP4s if over MAX_CLOUD_AUDIO_BYTES
+    const audioBlobs = nextBlobs.filter((b) => /^audio\/[^/]+\.mp4$/i.test(b.path));
+    let totalAudioBytes = audioBlobs.reduce((sum, b) => sum + (b.size || 0), 0);
+
+    const evictedCodes = [];
+    if (totalAudioBytes > MAX_CLOUD_AUDIO_BYTES) {
+      const candidates = audioBlobs
+        .filter((b) => b.path !== targetPath)
+        .map((b) => {
+          const code = b.path.replace(/^audio\//, '').replace(/\.mp4$/i, '');
+          const ts = Date.parse(audioIndex[code]?.updatedAt || '') || 0;
+          return { blob: b, code, ts, size: b.size || 0 };
+        })
+        .sort((a, b) => a.ts - b.ts);
+
+      for (const item of candidates) {
+        if (totalAudioBytes <= MAX_CLOUD_AUDIO_BYTES) break;
+        nextBlobs = nextBlobs.filter((b) => b.path !== item.blob.path);
+        delete audioIndex[item.code];
+        totalAudioBytes -= item.size;
+        evictedCodes.push(item.code);
+      }
+    }
+
+    // Prune index entries whose files no longer exist
+    const existingAudioPaths = new Set(nextBlobs.map((b) => b.path));
+    for (const key of Object.keys(audioIndex)) {
+      if (!existingAudioPaths.has(`audio/${key}.mp4`)) {
+        delete audioIndex[key];
+      }
+    }
+
+    const indexSha = await createGitBlob(Buffer.from(JSON.stringify(audioIndex, null, 2), 'utf8'));
+    nextBlobs.push({ path: 'audio/index.json', mode: '100644', sha: indexSha });
+
+    const shouldSquash = evictedCodes.length > 0;
+    const msg = shouldSquash
+      ? `Sync audio ${roomCode}.mp4 & squash (evicted oldest: ${evictedCodes.join(', ')})`
+      : `Sync audio ${roomCode}.mp4`;
+
+    await commitFullTreeAndUpdateRef({
+      cfg,
+      headSha,
+      treeEntries: nextBlobs,
+      message: msg,
+      squash: shouldSquash
+    });
+
+    knownShas.set(targetPath, mp4Sha);
+    if (shouldSquash) {
+      console.log(
+        `[CloudSync] Evicted ${evictedCodes.length} old audio file(s) and squashed ${cfg.branch} (now ${(totalAudioBytes / 1024 / 1024).toFixed(1)} MB)`
+      );
+    } else {
+      console.log(
+        `[CloudSync] Backed up ${targetPath} (${(mp4Buffer.length / 1024 / 1024).toFixed(2)} MB) to ${cfg.repo}@${cfg.branch}`
+      );
+    }
+  });
+}
+
+export async function restoreSessionMp4FromCloud(roomCode) {
+  if (!isCloudSyncEnabled()) return null;
+  try {
+    const { blobs } = await getBranchHeadAndTree();
+    const targetPath = `audio/${roomCode}.mp4`;
+    const entry = blobs.find((b) => b.path === targetPath);
+    if (!entry) return null;
+    const res = await ghRequestRaw(`git/blobs/${entry.sha}`);
+    if (!res || !res.ok) return null;
+    const arrBuf = await res.arrayBuffer();
+    return Buffer.from(arrBuf);
+  } catch (err) {
+    console.error(`[CloudSync] Failed to restore audio for ${roomCode}:`, err?.message || err);
+    return null;
+  }
+}
+
 export function queueSessionDelete(roomCode) {
   if (!isCloudSyncEnabled()) return;
   const remotePath = `sessions/${roomCode}.json`;
@@ -154,6 +370,25 @@ export function queueSessionDelete(roomCode) {
   enqueuePathOp(remotePath, () =>
     deleteRemoteFile(remotePath, `Delete session ${roomCode}`)
   );
+  // Also remove backed-up audio MP4 (and squash history to reclaim space) if present
+  enqueuePathOp('__audio_git__', async () => {
+    const { cfg, headSha, blobs } = await getBranchHeadAndTree();
+    const audioPath = `audio/${roomCode}.mp4`;
+    if (!blobs.some((b) => b.path === audioPath)) return;
+    const audioIndex = await readAudioIndexFromBlobs(blobs);
+    delete audioIndex[roomCode];
+    const nextBlobs = blobs.filter((b) => b.path !== audioPath && b.path !== 'audio/index.json');
+    const indexSha = await createGitBlob(Buffer.from(JSON.stringify(audioIndex, null, 2), 'utf8'));
+    nextBlobs.push({ path: 'audio/index.json', mode: '100644', sha: indexSha });
+    await commitFullTreeAndUpdateRef({
+      cfg,
+      headSha,
+      treeEntries: nextBlobs,
+      message: `Delete audio ${roomCode}.mp4 & squash`,
+      squash: true
+    });
+    knownShas.delete(audioPath);
+  });
 }
 
 export async function restoreSlideFromCloud(roomCode, filename, localFullPath) {

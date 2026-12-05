@@ -12,6 +12,8 @@ import {
   getAudioFilePath,
   buildMergedSessionWav,
   buildMergedSessionMp4,
+  convertWavBufferToMp4,
+  backupSessionAudioToCloud,
   saveSlideImage,
   getSlideFilePath,
   ensureSlideFilePath,
@@ -20,7 +22,7 @@ import {
   deleteSession,
   listRecentSessions
 } from './sessionStore.js';
-import { getCloudSyncInfo } from './cloudSync.js';
+import { getCloudSyncInfo, queueSessionMp4Upload } from './cloudSync.js';
 import { WsHub } from './wsHub.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -81,6 +83,24 @@ function sendJson(res, statusCode, payload) {
     'Cache-Control': 'no-store'
   });
   res.end(body);
+}
+
+function readRawBody(req, maxBytes = 120 * 1024 * 1024) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let total = 0;
+    req.on('data', (chunk) => {
+      total += chunk.length;
+      if (total > maxBytes) {
+        reject(new Error('Payload too large'));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks)));
+    req.on('error', reject);
+  });
 }
 
 function readJsonBody(req, maxBytes = 25 * 1024 * 1024) {
@@ -227,11 +247,19 @@ export function createAppServer() {
               new Set(patch.keywords.map((k) => String(k).trim()).filter(Boolean))
             ).slice(0, 200);
           }
+          const wasRecording = Boolean(session.isRecording);
           if (typeof patch.isRecording === 'boolean') session.isRecording = patch.isRecording;
           if (patch.activeMicDevice !== undefined) session.activeMicDevice = patch.activeMicDevice;
           if (typeof patch.elapsedMs === 'number') session.elapsedMs = Math.max(0, patch.elapsedMs);
 
           persistSession(session.roomCode);
+          if (wasRecording && session.isRecording === false) {
+            // Slight delay so the final audio chunk finishes uploading before merging to MP4
+            const codeForBackup = session.roomCode;
+            setTimeout(() => {
+              backupSessionAudioToCloud(codeForBackup);
+            }, 3500);
+          }
           wsHub.broadcastToRoom(session.roomCode, {
             type: 'SESSION_META_UPDATE',
             patch: {
@@ -611,6 +639,41 @@ export function createAppServer() {
           'Cache-Control': 'no-store'
         });
         res.end(merged.buffer);
+        return;
+      }
+
+      // Rescue export: accept client-merged WAV (from local IndexedDB), convert to MP4 & back up to cloud
+      if (audioExportMatch && req.method === 'POST') {
+        const code = normalizeRoomCode(audioExportMatch[1]);
+        const wavBuf = await readRawBody(req);
+        if (!wavBuf || wavBuf.length < 44 || wavBuf.toString('ascii', 0, 4) !== 'RIFF') {
+          return sendJson(res, 400, { error: '無效的 WAV 音訊資料' });
+        }
+        let mp4Buffer;
+        try {
+          mp4Buffer = await convertWavBufferToMp4(wavBuf);
+        } catch (err) {
+          if (err?.code === 'ENOENT') {
+            return sendJson(res, 503, {
+              error: '伺服器尚未安裝 MP4 轉檔元件（ffmpeg）'
+            });
+          }
+          throw err;
+        }
+        queueSessionMp4Upload(code, mp4Buffer);
+        const session = getSession(code);
+        const safeTitle = (session?.title || 'medlecture')
+          .replace(/[\\/:*?"<>|]+/g, '_')
+          .trim()
+          .slice(0, 48);
+        const filename = `${safeTitle || 'medlecture'}_${code}.mp4`;
+        res.writeHead(200, {
+          'Content-Type': 'audio/mp4',
+          'Content-Length': mp4Buffer.length,
+          'Content-Disposition': `attachment; filename="medlecture_${code}.mp4"; filename*=UTF-8''${encodeURIComponent(filename)}`,
+          'Cache-Control': 'no-store'
+        });
+        res.end(mp4Buffer);
         return;
       }
 

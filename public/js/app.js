@@ -2383,26 +2383,135 @@ function init() {
     btn.disabled = true;
     const origHtml = btn.innerHTML;
     btn.innerHTML = `${icon('loader', 'icon-sm icon-spin')}<span>打包錄音中...</span>`;
+
+    const triggerDownload = (blob, filename) => {
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 5000);
+    };
+
     try {
       const code = state.session.roomCode;
-      const res = await fetch(`/api/sessions/${encodeURIComponent(code)}/audio-export`);
+      const safeTitle = (state.session.title || 'medlecture').replace(/[\\/:*?"<>|]+/g, '_').slice(0, 48);
+      let res = await fetch(`/api/sessions/${encodeURIComponent(code)}/audio-export`);
+
+      if (res.status === 404) {
+        // Server restarted before cloud MP4 existed — rescue from this device's local IndexedDB!
+        btn.innerHTML = `${icon('loader', 'icon-sm icon-spin')}<span>從本機救回原音中...</span>`;
+        const sortedSegs = [...(state.session.segments || [])].sort(
+          (a, b) => (a.startTimeMs || 0) - (b.startTimeMs || 0)
+        );
+        const pcmParts = [];
+        let sampleRate = 16000;
+        let numChannels = 1;
+        let bitsPerSample = 16;
+
+        for (const seg of sortedSegs) {
+          const localBlob = await getLocalAudioBlob(seg.id);
+          if (!localBlob) continue;
+          const arrBuf = await localBlob.arrayBuffer();
+          if (arrBuf.byteLength <= 44) continue;
+          const view = new DataView(arrBuf);
+          const riff =
+            String.fromCharCode(view.getUint8(0), view.getUint8(1), view.getUint8(2), view.getUint8(3));
+          if (riff !== 'RIFF') continue;
+          numChannels = view.getUint16(22, true) || 1;
+          sampleRate = view.getUint32(24, true) || 16000;
+          bitsPerSample = view.getUint16(34, true) || 16;
+
+          // Locate 'data' chunk
+          let off = 12;
+          let dataStart = 44;
+          let dataLen = arrBuf.byteLength - 44;
+          while (off + 8 <= arrBuf.byteLength) {
+            const cid = String.fromCharCode(
+              view.getUint8(off),
+              view.getUint8(off + 1),
+              view.getUint8(off + 2),
+              view.getUint8(off + 3)
+            );
+            const csize = view.getUint32(off + 4, true);
+            if (cid === 'data') {
+              dataStart = off + 8;
+              dataLen = Math.min(csize, arrBuf.byteLength - dataStart);
+              break;
+            }
+            off += 8 + csize + (csize % 2);
+          }
+          if (dataLen > 0) {
+            if (pcmParts.length > 0) {
+              // 200ms silence gap between utterances
+              const bytesPerSample = numChannels * Math.floor(bitsPerSample / 8);
+              const gapBytes = Math.floor(sampleRate * 0.2) * bytesPerSample;
+              pcmParts.push(new Uint8Array(gapBytes));
+            }
+            pcmParts.push(new Uint8Array(arrBuf, dataStart, dataLen));
+          }
+        }
+
+        if (!pcmParts.length) {
+          throw new Error('伺服器與此裝置本機皆無此場次原音（請至當初錄音的那台裝置點擊匯出以救回）');
+        }
+
+        const totalPcm = pcmParts.reduce((s, p) => s + p.byteLength, 0);
+        const blockAlign = numChannels * Math.floor(bitsPerSample / 8);
+        const wavOut = new Uint8Array(44 + totalPcm);
+        const hdr = new DataView(wavOut.buffer);
+        const writeAscii = (o, str) => {
+          for (let i = 0; i < str.length; i++) hdr.setUint8(o + i, str.charCodeAt(i));
+        };
+        writeAscii(0, 'RIFF');
+        hdr.setUint32(4, 36 + totalPcm, true);
+        writeAscii(8, 'WAVE');
+        writeAscii(12, 'fmt ');
+        hdr.setUint32(16, 16, true);
+        hdr.setUint16(20, 1, true);
+        hdr.setUint16(22, numChannels, true);
+        hdr.setUint32(24, sampleRate, true);
+        hdr.setUint32(28, sampleRate * blockAlign, true);
+        hdr.setUint16(32, blockAlign, true);
+        hdr.setUint16(34, bitsPerSample, true);
+        writeAscii(36, 'data');
+        hdr.setUint32(40, totalPcm, true);
+        let cursor = 44;
+        for (const p of pcmParts) {
+          wavOut.set(p, cursor);
+          cursor += p.byteLength;
+        }
+        const mergedWavBlob = new Blob([wavOut], { type: 'audio/wav' });
+
+        btn.innerHTML = `${icon('loader', 'icon-sm icon-spin')}<span>轉檔並備份 MP4...</span>`;
+        const postRes = await fetch(`/api/sessions/${encodeURIComponent(code)}/audio-export`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'audio/wav' },
+          body: mergedWavBlob
+        });
+        if (postRes.ok) {
+          const mp4Blob = await postRes.blob();
+          triggerDownload(mp4Blob, `${safeTitle}_${code}.mp4`);
+          showToast('已從本機救回錄音並轉檔匯出 (.mp4)，同時已補備份至雲端');
+          return;
+        }
+        // Fallback: if ffmpeg is unavailable, still save the rescued WAV locally
+        triggerDownload(mergedWavBlob, `${safeTitle}_${code}.wav`);
+        showToast('已從本機救回並匯出錄音檔 (.wav)');
+        return;
+      }
+
       if (!res.ok) {
         const err = await res.json().catch(() => ({}));
         throw new Error(err.error || '無法匯出錄音檔');
       }
       const blob = await res.blob();
-      const safeTitle = (state.session.title || 'medlecture').replace(/[\\/:*?"<>|]+/g, '_').slice(0, 48);
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `${safeTitle}_${code}.mp4`;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      setTimeout(() => URL.revokeObjectURL(url), 5000);
+      triggerDownload(blob, `${safeTitle}_${code}.mp4`);
       showToast('已匯出完整場次錄音檔 (.mp4)');
     } catch (err) {
-      showToast(`匯出錄音檔失敗：${err.message}`);
+      showToast(`匯出錄音檔失敗：${err.message}`, 5000);
     } finally {
       btn.disabled = false;
       btn.innerHTML = origHtml;

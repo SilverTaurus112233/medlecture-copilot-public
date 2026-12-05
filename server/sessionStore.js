@@ -8,9 +8,11 @@ import { fileURLToPath } from 'node:url';
 import {
   scheduleSessionUpload,
   queueSlideUpload,
+  queueSessionMp4Upload,
   queueSessionDelete,
   restoreSessionsFromCloud,
-  restoreSlideFromCloud
+  restoreSlideFromCloud,
+  restoreSessionMp4FromCloud
 } from './cloudSync.js';
 
 const execFileAsync = promisify(execFile);
@@ -305,37 +307,79 @@ async function resolveFfmpegPath() {
   return cachedFfmpegPath;
 }
 
-export async function buildMergedSessionMp4(rawCode) {
-  const merged = buildMergedSessionWav(rawCode);
-  if (!merged) return null;
-
+export async function convertWavBufferToMp4(wavBuffer) {
   const ffmpegPath = await resolveFfmpegPath();
   const id = crypto.randomBytes(6).toString('hex');
   const tmpWav = path.join(os.tmpdir(), `medlecture_${id}.wav`);
   const tmpMp4 = path.join(os.tmpdir(), `medlecture_${id}.mp4`);
 
   try {
-    fs.writeFileSync(tmpWav, merged.buffer);
+    fs.writeFileSync(tmpWav, wavBuffer);
     await execFileAsync(ffmpegPath, [
       '-y',
       '-i', tmpWav,
       '-vn',
       '-c:a', 'aac',
-      '-b:a', '64k',
+      '-b:a', '48k',
       '-ar', '16000',
       '-ac', '1',
       '-movflags', '+faststart',
       tmpMp4
     ]);
-    const mp4Buffer = fs.readFileSync(tmpMp4);
-    return {
-      buffer: mp4Buffer,
-      filename: merged.filename.replace(/\.wav$/i, '.mp4'),
-      segmentCount: merged.segmentCount
-    };
+    return fs.readFileSync(tmpMp4);
   } finally {
     fs.rmSync(tmpWav, { force: true });
     fs.rmSync(tmpMp4, { force: true });
+  }
+}
+
+export async function buildMergedSessionMp4(rawCode) {
+  const code = normalizeRoomCode(rawCode);
+  const session = getSession(code);
+  const safeTitle = (session?.title || 'medlecture')
+    .replace(/[\\/:*?"<>|]+/g, '_')
+    .trim()
+    .slice(0, 48);
+  const filename = `${safeTitle || 'medlecture'}_${code}.mp4`;
+
+  const merged = buildMergedSessionWav(code);
+  if (merged) {
+    const mp4Buffer = await convertWavBufferToMp4(merged.buffer);
+    // Keep cloud backup fresh in background
+    queueSessionMp4Upload(code, mp4Buffer);
+    return {
+      buffer: mp4Buffer,
+      filename,
+      segmentCount: merged.segmentCount
+    };
+  }
+
+  // Render ephemeral disk was cleared — fall back to cloud-backed MP4 on session-data
+  const cloudMp4 = await restoreSessionMp4FromCloud(code);
+  if (cloudMp4 && cloudMp4.length > 0) {
+    return {
+      buffer: cloudMp4,
+      filename,
+      segmentCount: session?.segments?.length || 0
+    };
+  }
+
+  return null;
+}
+
+export async function backupSessionAudioToCloud(rawCode) {
+  const code = normalizeRoomCode(rawCode);
+  const merged = buildMergedSessionWav(code);
+  if (!merged) return false;
+  try {
+    const mp4Buffer = await convertWavBufferToMp4(merged.buffer);
+    queueSessionMp4Upload(code, mp4Buffer);
+    return true;
+  } catch (err) {
+    if (err?.code !== 'ENOENT') {
+      console.error(`[AudioBackup] Failed to backup MP4 for ${code}:`, err?.message || err);
+    }
+    return false;
   }
 }
 

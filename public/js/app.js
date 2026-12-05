@@ -88,6 +88,46 @@ function showToast(message, durationMs = 3400) {
   }, durationMs);
 }
 
+function showConfirmDialog({ title = '確認操作', message = '', confirmText = '確認', danger = true } = {}) {
+  const backdrop = el('confirmModalBackdrop');
+  if (!backdrop) return Promise.resolve(window.confirm(message));
+
+  el('confirmModalTitleText').textContent = title;
+  el('confirmModalMessage').textContent = message;
+  const okBtn = el('btnConfirmOk');
+  const cancelBtn = el('btnConfirmCancel');
+  const closeBtn = el('btnCloseConfirmModal');
+  okBtn.textContent = confirmText;
+  okBtn.className = danger ? 'btn btn-danger' : 'btn btn-primary';
+  backdrop.classList.remove('hidden');
+
+  return new Promise((resolve) => {
+    const finish = (result) => {
+      backdrop.classList.add('hidden');
+      okBtn.removeEventListener('click', onOk);
+      cancelBtn.removeEventListener('click', onCancel);
+      closeBtn.removeEventListener('click', onCancel);
+      backdrop.removeEventListener('click', onBackdrop);
+      window.removeEventListener('keydown', onKey);
+      resolve(result);
+    };
+    const onOk = () => finish(true);
+    const onCancel = () => finish(false);
+    const onBackdrop = (e) => {
+      if (e.target === backdrop) finish(false);
+    };
+    const onKey = (e) => {
+      if (e.key === 'Escape') finish(false);
+    };
+
+    okBtn.addEventListener('click', onOk);
+    cancelBtn.addEventListener('click', onCancel);
+    closeBtn.addEventListener('click', onCancel);
+    backdrop.addEventListener('click', onBackdrop);
+    window.addEventListener('keydown', onKey);
+  });
+}
+
 function escapeHtml(str) {
   return String(str ?? '')
     .replace(/&/g, '&amp;')
@@ -1310,10 +1350,13 @@ function createSegmentCardEl(seg, segNotes) {
     retranslateSegment(seg);
   });
 
-  article.querySelector('.btn-delete-seg')?.addEventListener('click', () => {
-    if (!window.confirm(`確定要刪除 [${formatTimestamp(seg.startTimeMs)}] 這張逐字稿卡片嗎？`)) {
-      return;
-    }
+  article.querySelector('.btn-delete-seg')?.addEventListener('click', async () => {
+    const ok = await showConfirmDialog({
+      title: '確認刪除段落卡片',
+      message: `確定要刪除 [${formatTimestamp(seg.startTimeMs)}] 這張逐字稿卡片嗎？\n刪除後無法復原。`,
+      confirmText: '確認刪除'
+    });
+    if (!ok) return;
     if (state.activeEditSegmentId === seg.id) {
       state.activeEditSegmentId = null;
       state.editDraft = null;
@@ -1330,7 +1373,13 @@ function createSegmentCardEl(seg, segNotes) {
   });
 
   article.querySelectorAll('.btn-del-note').forEach((btn) => {
-    btn.addEventListener('click', () => {
+    btn.addEventListener('click', async () => {
+      const ok = await showConfirmDialog({
+        title: '確認刪除筆記',
+        message: '確定要刪除這則行內筆記嗎？',
+        confirmText: '確認刪除'
+      });
+      if (!ok) return;
       const noteId = btn.dataset.noteId;
       state.session.notes = state.session.notes.filter((n) => n.id !== noteId);
       syncClient.send({ type: 'NOTE_DELETE', noteId });
@@ -1409,7 +1458,13 @@ function createSlideCardEl(slide) {
     reanalyzeSlide(slide);
   });
 
-  article.querySelector('.btn-del-slide')?.addEventListener('click', () => {
+  article.querySelector('.btn-del-slide')?.addEventListener('click', async () => {
+    const ok = await showConfirmDialog({
+      title: '確認移除投影片',
+      message: `確定要移除 [${formatTimestamp(slide.timestampMs)}] 這張投影片嗎？\n移除後無法復原。`,
+      confirmText: '確認移除'
+    });
+    if (!ok) return;
     state.session.slides = state.session.slides.filter((s) => s.id !== slide.id);
     syncClient.send({ type: 'SLIDE_DELETE', slideId: slide.id });
     renderTimeline();
@@ -1449,7 +1504,13 @@ function createStandaloneNoteEl(note) {
     </div>
   `;
 
-  article.querySelector('.btn-del-standalone')?.addEventListener('click', () => {
+  article.querySelector('.btn-del-standalone')?.addEventListener('click', async () => {
+    const ok = await showConfirmDialog({
+      title: '確認刪除筆記',
+      message: `確定要刪除 [${formatTimestamp(note.timestampMs)}] 這則筆記嗎？`,
+      confirmText: '確認刪除'
+    });
+    if (!ok) return;
     state.session.notes = state.session.notes.filter((n) => n.id !== note.id);
     syncClient.send({ type: 'NOTE_DELETE', noteId: note.id });
     renderTimeline();
@@ -1677,10 +1738,16 @@ async function loadRecentSessionsList() {
       });
 
       row.querySelector('[data-action="delete"]')?.addEventListener('click', async () => {
+        const stats = `${s.segmentCount || 0} 段逐字稿・${s.slideCount || 0} 張投影片・${s.noteCount || 0} 則筆記`;
         const msg = isCurrent
-          ? `確定要刪除目前場次「${s.title}」（房號 ${s.displayCode}）？\n刪除後將自動切換至其他場次，且所有逐字稿、錄音與投影片皆無法復原。`
-          : `確定要刪除場次「${s.title}」（房號 ${s.displayCode}）？\n此場次的逐字稿、錄音與投影片將會永久移除。`;
-        if (!window.confirm(msg)) return;
+          ? `確定要永久刪除目前場次「${s.title}」（房號 ${s.displayCode}）嗎？\n\n內含：${stats}\n刪除後將自動切換至其他場次，且所有逐字稿、錄音與投影片皆無法復原。`
+          : `確定要永久刪除場次「${s.title}」（房號 ${s.displayCode}）嗎？\n\n內含：${stats}\n此場次的逐字稿、錄音與投影片將會永久移除且無法復原。`;
+        const ok = await showConfirmDialog({
+          title: '確認刪除演講場次',
+          message: msg,
+          confirmText: '永久刪除場次'
+        });
+        if (!ok) return;
         try {
           if (isCurrent && audioEngine.isRecording) {
             await audioEngine.stop();
@@ -2540,7 +2607,20 @@ function init() {
     }
   });
 
-  el('btnClearTimeline').addEventListener('click', () => {
+  el('btnClearTimeline').addEventListener('click', async () => {
+    const segCount = (state.session.segments || []).length;
+    const slideCount = (state.session.slides || []).length;
+    const noteCount = (state.session.notes || []).length;
+    if (!segCount && !slideCount && !noteCount) {
+      showToast('本場次時間軸目前為空');
+      return;
+    }
+    const ok = await showConfirmDialog({
+      title: '確認清空本場紀錄',
+      message: `確定要清空目前場次「${state.session.title || '未命名場次'}」的所有內容嗎？\n\n將清除：${segCount} 段逐字稿・${slideCount} 張投影片・${noteCount} 則筆記。\n此操作會同步至所有配對裝置且無法復原。`,
+      confirmText: '確認清空本場'
+    });
+    if (!ok) return;
     syncClient.send({ type: 'CLEAR_TIMELINE' });
     showToast('已清空本場時間軸紀錄');
   });
@@ -2560,7 +2640,12 @@ function init() {
         showToast('沒有其他可清理的空白場次');
         return;
       }
-      if (!window.confirm(`確定要一鍵刪除 ${empties.length} 個空白歷史場次嗎？`)) return;
+      const ok = await showConfirmDialog({
+        title: '確認清除空白場次',
+        message: `即將一鍵刪除 ${empties.length} 個沒有任何逐字稿、投影片與筆記的空白歷史場次。\n\n確定要清除嗎？`,
+        confirmText: `確認清除 (${empties.length})`
+      });
+      if (!ok) return;
       for (const s of empties) {
         await fetch(`/api/sessions/${encodeURIComponent(s.roomCode)}`, { method: 'DELETE' });
       }

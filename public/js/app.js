@@ -270,12 +270,13 @@ const syncClient = new RoomSyncClient({
 
       case 'SEGMENT_UPSERT': {
         if (msg.segment) {
+          const isExisting = state.session.segments.some((s) => s.id === msg.segment.id);
           upsertLocalList(state.session.segments, msg.segment, 'startTimeMs');
           if (Array.isArray(msg.keywords)) {
             state.session.keywords = msg.keywords;
             renderKeywordCloud();
           }
-          renderTimeline();
+          renderTimeline({ preserveScroll: isExisting || state.batchRetranslating });
           renderCompanionFeed();
         }
         break;
@@ -283,7 +284,7 @@ const syncClient = new RoomSyncClient({
 
       case 'SEGMENT_DELETE': {
         state.session.segments = state.session.segments.filter((s) => s.id !== msg.segmentId);
-        renderTimeline();
+        renderTimeline({ preserveScroll: true });
         renderCompanionFeed();
         break;
       }
@@ -883,8 +884,9 @@ function renderKeywordCloud() {
   }
 }
 
-function renderTimeline() {
+function renderTimeline({ preserveScroll = false } = {}) {
   const stream = el('timelineStream');
+  const prevScrollTop = stream.scrollTop;
   stream.classList.toggle('hide-english', !state.showEnglish);
 
   const segments = state.session.segments || [];
@@ -967,7 +969,17 @@ function renderTimeline() {
     }
   }
 
-  if (state.autoScroll && !state.activeEditSegmentId && !state.activeNoteSegmentId) {
+  const shouldKeepPos =
+    preserveScroll ||
+    state.batchRetranslating ||
+    Boolean(state.activeEditSegmentId) ||
+    Boolean(state.activeNoteSegmentId);
+
+  if (shouldKeepPos) {
+    stream.style.scrollBehavior = 'auto';
+    stream.scrollTop = prevScrollTop;
+    stream.style.scrollBehavior = '';
+  } else if (state.autoScroll) {
     stream.scrollTop = stream.scrollHeight;
   }
 }

@@ -2053,6 +2053,16 @@ function init() {
     el('sideRail').classList.remove('mobile-drawer-open');
   });
 
+  el('btnReloadPage')?.addEventListener('click', () => {
+    if (
+      audioEngine.isRecording &&
+      !window.confirm('目前正在錄音中，重新整理將會停止收音並重新載入頁面，確定要重新整理嗎？')
+    ) {
+      return;
+    }
+    window.location.reload();
+  });
+
   el('btnToggleTheme').addEventListener('click', () => {
     applyTheme(state.theme === 'dark' ? 'light' : 'dark');
   });

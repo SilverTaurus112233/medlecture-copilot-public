@@ -605,7 +605,11 @@ i[data-icon] {
    ========================================================================== */
 .timeline-stream {
   flex: 1;
+  min-width: 0;
+  max-width: 100%;
   overflow-y: auto;
+  overflow-x: hidden;
+  touch-action: pan-y;
   padding: 22px 26px 28px;
   display: flex;
   flex-direction: column;
@@ -836,6 +840,10 @@ i[data-icon] {
 
 .med-term {
   display: inline-block;
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: break-word;
   font-family: var(--font-mono);
   font-size: 0.85em;
   font-weight: 600;
@@ -981,6 +989,8 @@ i[data-icon] {
   grid-template-columns: 224px minmax(0, 1fr);
   gap: 16px;
   align-items: start;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .slide-thumb-btn {
@@ -1006,6 +1016,11 @@ i[data-icon] {
   object-fit: cover;
 }
 
+.slide-meta {
+  min-width: 0;
+  max-width: 100%;
+}
+
 .slide-meta h4 {
   margin: 0 0 7px;
   font-family: var(--font-serif);
@@ -1013,6 +1028,8 @@ i[data-icon] {
   font-weight: 700;
   line-height: 1.4;
   color: var(--text-primary);
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .slide-points {
@@ -1024,6 +1041,8 @@ i[data-icon] {
   display: flex;
   flex-direction: column;
   gap: 4px;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .slide-terms-row {

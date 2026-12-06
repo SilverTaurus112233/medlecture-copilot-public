@@ -225,6 +225,13 @@ const audioEngine = new LectureAudioEngine({
     });
   },
   onStop(finalElapsedMs) {
+    if (state.handoffStopInProgress) {
+      state.handoffStopInProgress = false;
+      state.session.elapsedMs = Math.max(state.session.elapsedMs || 0, finalElapsedMs);
+      updateRecordingControlsUi();
+      renderInterimBar('');
+      return;
+    }
     state.session.isRecording = false;
     state.session.activeMicDevice = null;
     state.session.elapsedMs = finalElapsedMs;
@@ -365,6 +372,23 @@ const syncClient = new RoomSyncClient({
       case 'SLIDE_DELETE': {
         state.session.slides = state.session.slides.filter((s) => s.id !== msg.slideId);
         renderTimeline();
+        break;
+      }
+
+      case 'STOP_RECORDING_REQUESTED': {
+        const nextDev = msg.newActiveDevice || '另一台裝置';
+        if (audioEngine.isRecording) {
+          state.handoffStopInProgress = true;
+          await audioEngine.stop();
+          state.session.isRecording = true;
+          state.session.activeMicDevice = nextDev;
+          updateRecordingControlsUi();
+          showToast(`已由「${nextDev}」無縫接手收音，本機已自動停止錄音`, 4500);
+        } else {
+          state.session.isRecording = true;
+          state.session.activeMicDevice = nextDev;
+          updateRecordingControlsUi();
+        }
         break;
       }
 
@@ -943,11 +967,20 @@ function updateRecordingControlsUi() {
   if (audioEngine.isRecording) {
     micBtn.innerHTML = `${icon('stop')}<span>停止收音</span>`;
     micBtn.className = 'btn btn-danger';
+    micBtn.title = '停止目前收音';
     tabBtn.disabled = true;
     flushBtn.hidden = false;
+  } else if (state.session.isRecording) {
+    const activeDev = state.session.activeMicDevice || '另一台裝置';
+    micBtn.innerHTML = `${icon('mic')}<span>接手收音</span>`;
+    micBtn.className = 'btn';
+    micBtn.title = `目前由「${activeDev}」收音中，點擊可確認並由本機無縫接手收音`;
+    tabBtn.disabled = false;
+    flushBtn.hidden = true;
   } else {
     micBtn.innerHTML = `${icon('mic')}<span>開始現場收音</span>`;
     micBtn.className = 'btn btn-primary';
+    micBtn.title = '開始現場收音';
     tabBtn.disabled = false;
     flushBtn.hidden = true;
   }
@@ -2055,20 +2088,43 @@ function init() {
       await audioEngine.stop();
       return;
     }
+
+    let isHandoff = false;
+    if (state.session.isRecording) {
+      const prevDevice = state.session.activeMicDevice || '另一台裝置';
+      const ok = await showConfirmDialog({
+        title: '無縫切換收音裝置',
+        message: `目前正由「${prevDevice}」收音中。\n\n確認要改由本機（${state.deviceLabel}）接手收音嗎？\n確認後將自動停止對方的收音，並從目前時間軸無縫接續錄製。`,
+        confirmText: '確認接手收音',
+        danger: false
+      });
+      if (!ok) return;
+      isHandoff = true;
+    }
+
     try {
+      const startMs = getEffectiveElapsedMs();
       await audioEngine.start({
         sourceType: 'mic',
-        initialElapsedMs: state.session.elapsedMs || 0,
+        initialElapsedMs: startMs,
         speechLang: state.sourceLang || 'auto'
       });
+      if (isHandoff) {
+        syncClient.send({
+          type: 'REQUEST_STOP_RECORDING',
+          newActiveDevice: state.deviceLabel
+        });
+      }
       state.session.isRecording = true;
       state.session.activeMicDevice = state.deviceLabel;
       updateRecordingControlsUi();
       syncClient.send({
         type: 'SESSION_META_UPDATE',
-        patch: { isRecording: true, activeMicDevice: state.deviceLabel }
+        patch: { isRecording: true, activeMicDevice: state.deviceLabel, elapsedMs: startMs }
       });
-      if (!hasDirectGemini() && !peerHasApiKey()) {
+      if (isHandoff) {
+        showToast(`已由「${state.deviceLabel}」無縫接手收音，已自動暫停原裝置錄音`, 4200);
+      } else if (!hasDirectGemini() && !peerHasApiKey()) {
         showToast('已開始本地原音錄製（填入 Gemini API Key 即可啟用即時台灣醫學繁中翻譯）', 4500);
       } else {
         showToast('已啟動現場收音與防休眠保護，講者停頓時自動輸出雙語時間軸');
@@ -2080,19 +2136,41 @@ function init() {
 
   el('btnRecordTab').addEventListener('click', async () => {
     if (audioEngine.isRecording) return;
+
+    let isHandoff = false;
+    const nextLabel = `${state.deviceLabel} (分頁音訊)`;
+    if (state.session.isRecording) {
+      const prevDevice = state.session.activeMicDevice || '另一台裝置';
+      const ok = await showConfirmDialog({
+        title: '無縫切換至分頁音訊',
+        message: `目前正由「${prevDevice}」收音中。\n\n確認要改由本機擷取分頁音訊，並自動停止對方的收音嗎？`,
+        confirmText: '確認切換收音',
+        danger: false
+      });
+      if (!ok) return;
+      isHandoff = true;
+    }
+
     try {
+      const startMs = getEffectiveElapsedMs();
       await audioEngine.start({
         sourceType: 'tab',
-        initialElapsedMs: state.session.elapsedMs || 0
+        initialElapsedMs: startMs
       });
+      if (isHandoff) {
+        syncClient.send({
+          type: 'REQUEST_STOP_RECORDING',
+          newActiveDevice: nextLabel
+        });
+      }
       state.session.isRecording = true;
-      state.session.activeMicDevice = `${state.deviceLabel} (分頁音訊)`;
+      state.session.activeMicDevice = nextLabel;
       updateRecordingControlsUi();
       syncClient.send({
         type: 'SESSION_META_UPDATE',
-        patch: { isRecording: true, activeMicDevice: state.session.activeMicDevice }
+        patch: { isRecording: true, activeMicDevice: nextLabel, elapsedMs: startMs }
       });
-      showToast('已連線分頁純淨音訊流');
+      showToast(isHandoff ? '已無縫切換為分頁純淨音訊流，並自動暫停原裝置錄音' : '已連線分頁純淨音訊流');
     } catch {
       // Handled by audioEngine.onError
     }

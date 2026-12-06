@@ -277,6 +277,20 @@ export function createAppServer() {
           break;
         }
 
+        case 'REQUEST_STOP_RECORDING': {
+          if (!client.roomCode) return;
+          const nextDevice = String(msg.newActiveDevice || client.deviceLabel || '另一台裝置').slice(0, 60);
+          wsHub.broadcastToRoom(
+            client.roomCode,
+            {
+              type: 'STOP_RECORDING_REQUESTED',
+              newActiveDevice: nextDevice
+            },
+            client
+          );
+          break;
+        }
+
         case 'CLOCK_TICK': {
           if (!client.roomCode) return;
           const session = getSession(client.roomCode);

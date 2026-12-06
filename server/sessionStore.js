@@ -196,7 +196,7 @@ export function buildMergedSessionWav(rawCode) {
   if (!fs.existsSync(roomAudioDir)) return null;
 
   // Prefer chronological order from session.segments
-  const filePaths = [];
+  const entries = [];
   const seen = new Set();
   if (session?.segments?.length) {
     const sorted = [...session.segments].sort((a, b) => (a.startTimeMs || 0) - (b.startTimeMs || 0));
@@ -211,13 +211,13 @@ export function buildMergedSessionWav(rawCode) {
       }
       if (candidate && !seen.has(candidate) && fs.existsSync(candidate)) {
         seen.add(candidate);
-        filePaths.push(candidate);
+        entries.push({ filePath: candidate, seg });
       }
     }
   }
 
   // Fallback to any remaining WAV files in roomAudioDir
-  if (filePaths.length === 0) {
+  if (entries.length === 0) {
     const diskFiles = fs
       .readdirSync(roomAudioDir)
       .filter((f) => f.toLowerCase().endsWith('.wav'))
@@ -226,18 +226,22 @@ export function buildMergedSessionWav(rawCode) {
       const full = path.join(roomAudioDir, f);
       if (!seen.has(full)) {
         seen.add(full);
-        filePaths.push(full);
+        entries.push({ filePath: full, seg: null });
       }
     }
   }
 
-  if (filePaths.length === 0) return null;
+  if (entries.length === 0) return null;
 
   let format = null;
+  let byteRate = 0;
+  let cursorBytes = 0;
   const pcmParts = [];
-  for (const fp of filePaths) {
+  const segmentTimings = [];
+
+  for (const entry of entries) {
     try {
-      const parsed = parseWavBuffer(fs.readFileSync(fp));
+      const parsed = parseWavBuffer(fs.readFileSync(entry.filePath));
       if (!parsed) continue;
       if (!format) {
         format = {
@@ -245,14 +249,27 @@ export function buildMergedSessionWav(rawCode) {
           sampleRate: parsed.sampleRate,
           bitsPerSample: parsed.bitsPerSample
         };
+        const bytesPerSample = Math.max(1, Math.floor(format.bitsPerSample / 8));
+        byteRate = format.sampleRate * format.numChannels * bytesPerSample;
       }
       if (pcmParts.length > 0) {
         // Insert 200ms natural pause between utterances
         const bytesPerSample = Math.max(1, Math.floor(format.bitsPerSample / 8));
         const silenceBytes = Math.floor(format.sampleRate * 0.2) * format.numChannels * bytesPerSample;
         pcmParts.push(Buffer.alloc(silenceBytes));
+        cursorBytes += silenceBytes;
+      }
+      const offsetMs = byteRate > 0 ? Math.round((cursorBytes / byteRate) * 1000) : 0;
+      const durationMs = byteRate > 0 ? Math.round((parsed.pcmData.length / byteRate) * 1000) : 0;
+      if (entry.seg?.id) {
+        segmentTimings.push({
+          segmentId: entry.seg.id,
+          offsetMs,
+          durationMs
+        });
       }
       pcmParts.push(parsed.pcmData);
+      cursorBytes += parsed.pcmData.length;
     } catch {
       // skip unreadable chunk
     }
@@ -262,7 +279,7 @@ export function buildMergedSessionWav(rawCode) {
 
   const totalPcmBytes = pcmParts.reduce((sum, b) => sum + b.length, 0);
   const blockAlign = format.numChannels * Math.floor(format.bitsPerSample / 8);
-  const byteRate = format.sampleRate * blockAlign;
+  const headerByteRate = format.sampleRate * blockAlign;
   const header = Buffer.alloc(44);
   header.write('RIFF', 0, 'ascii');
   header.writeUInt32LE(36 + totalPcmBytes, 4);
@@ -272,7 +289,7 @@ export function buildMergedSessionWav(rawCode) {
   header.writeUInt16LE(1, 20); // PCM
   header.writeUInt16LE(format.numChannels, 22);
   header.writeUInt32LE(format.sampleRate, 24);
-  header.writeUInt32LE(byteRate, 28);
+  header.writeUInt32LE(headerByteRate, 28);
   header.writeUInt16LE(blockAlign, 32);
   header.writeUInt16LE(format.bitsPerSample, 34);
   header.write('data', 36, 'ascii');
@@ -286,7 +303,8 @@ export function buildMergedSessionWav(rawCode) {
   return {
     buffer: Buffer.concat([header, ...pcmParts]),
     filename: `${safeTitle || 'medlecture'}_${code}.wav`,
-    segmentCount: filePaths.length
+    segmentCount: entries.length,
+    segmentTimings
   };
 }
 
@@ -333,6 +351,173 @@ export async function convertWavBufferToMp4(wavBuffer) {
   }
 }
 
+function persistMergedSegmentTimings(code, segmentTimings) {
+  if (!Array.isArray(segmentTimings) || segmentTimings.length === 0) return;
+  const session = getSession(code);
+  if (!session?.segments?.length) return;
+  const timingMap = new Map(segmentTimings.map((t) => [t.segmentId, t]));
+  let changed = false;
+  for (const seg of session.segments) {
+    const t = timingMap.get(seg.id);
+    if (!t) continue;
+    if (seg.mergedOffsetMs !== t.offsetMs || seg.mergedDurationMs !== t.durationMs) {
+      seg.mergedOffsetMs = t.offsetMs;
+      seg.mergedDurationMs = t.durationMs;
+      changed = true;
+    }
+  }
+  if (changed) {
+    saveSession(session);
+  }
+}
+
+export function computeSegmentSliceWindow(session, filename) {
+  if (!session?.segments?.length || !filename) return null;
+  const safeFile = path.basename(filename);
+  const sorted = [...session.segments].sort((a, b) => (a.startTimeMs || 0) - (b.startTimeMs || 0));
+
+  const matchesFile = (seg) => {
+    if (seg.audioUrl) {
+      const fname = path.basename(seg.audioUrl.split('?')[0]);
+      if (fname === safeFile) return true;
+    }
+    if (seg.id) {
+      const safeId = String(seg.id).replace(/[^a-zA-Z0-9_-]/g, '');
+      if (`${safeId}.wav` === safeFile) return true;
+    }
+    return false;
+  };
+
+  const target = sorted.find(matchesFile);
+  if (!target) return null;
+
+  // Exact offset/duration recorded when the merged MP4 was generated
+  if (
+    Number.isFinite(target.mergedOffsetMs) &&
+    Number.isFinite(target.mergedDurationMs) &&
+    target.mergedDurationMs > 0
+  ) {
+    return {
+      startMs: Math.max(0, target.mergedOffsetMs),
+      durationMs: target.mergedDurationMs,
+      estimated: false
+    };
+  }
+
+  // Legacy fallback for sessions backed up before mergedOffsetMs was persisted:
+  // approximate cumulative offset matching buildMergedSessionWav's 200ms inter-segment silence.
+  let cursorMs = 0;
+  for (const seg of sorted) {
+    const segDur = Math.max(500, (seg.endTimeMs || 0) - (seg.startTimeMs || 0));
+    if (seg === target) {
+      const padBefore = Math.min(250, cursorMs);
+      return {
+        startMs: cursorMs - padBefore,
+        durationMs: segDur + padBefore + 500,
+        estimated: true
+      };
+    }
+    if (seg.audioUrl || seg.id) {
+      cursorMs += segDur + 200;
+    }
+  }
+
+  return null;
+}
+
+const pendingMp4Downloads = new Map();
+const pendingSegmentRestores = new Map();
+
+async function ensureCloudMp4Cached(code) {
+  const roomAudioDir = path.join(AUDIO_DIR, code);
+  const cachedPath = path.join(roomAudioDir, '_cloud_merged.mp4');
+  if (fs.existsSync(cachedPath) && fs.statSync(cachedPath).size > 0) {
+    return cachedPath;
+  }
+
+  if (pendingMp4Downloads.has(code)) {
+    return pendingMp4Downloads.get(code);
+  }
+
+  const task = (async () => {
+    try {
+      const cloudMp4 = await restoreSessionMp4FromCloud(code);
+      if (!cloudMp4 || cloudMp4.length === 0) return null;
+      fs.mkdirSync(roomAudioDir, { recursive: true });
+      const tmpPath = `${cachedPath}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+      fs.writeFileSync(tmpPath, cloudMp4);
+      fs.renameSync(tmpPath, cachedPath);
+      return cachedPath;
+    } finally {
+      pendingMp4Downloads.delete(code);
+    }
+  })();
+
+  pendingMp4Downloads.set(code, task);
+  return task;
+}
+
+export async function restoreSegmentWavFromCloud(rawCode, filename) {
+  const code = normalizeRoomCode(rawCode);
+  const safeFile = path.basename(filename);
+  const existing = getAudioFilePath(code, safeFile);
+  if (existing) return existing;
+
+  const key = `${code}/${safeFile}`;
+  if (pendingSegmentRestores.has(key)) {
+    return pendingSegmentRestores.get(key);
+  }
+
+  const task = (async () => {
+    try {
+      const session = getSession(code);
+      const win = computeSegmentSliceWindow(session, safeFile);
+      if (!win) return null;
+
+      const mp4Path = await ensureCloudMp4Cached(code);
+      if (!mp4Path) return null;
+
+      const ffmpegPath = await resolveFfmpegPath();
+      const roomAudioDir = path.join(AUDIO_DIR, code);
+      fs.mkdirSync(roomAudioDir, { recursive: true });
+      const targetPath = path.join(roomAudioDir, safeFile);
+      const tmpPath = `${targetPath}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+
+      const startSec = (win.startMs / 1000).toFixed(3);
+      const durSec = (Math.max(300, win.durationMs) / 1000).toFixed(3);
+
+      try {
+        await execFileAsync(ffmpegPath, [
+          '-y',
+          '-ss', startSec,
+          '-i', mp4Path,
+          '-t', durSec,
+          '-vn',
+          '-ar', '16000',
+          '-ac', '1',
+          '-c:a', 'pcm_s16le',
+          '-f', 'wav',
+          tmpPath
+        ]);
+        if (!fs.existsSync(tmpPath) || fs.statSync(tmpPath).size <= 44) {
+          fs.rmSync(tmpPath, { force: true });
+          return null;
+        }
+        fs.renameSync(tmpPath, targetPath);
+        return targetPath;
+      } catch (err) {
+        fs.rmSync(tmpPath, { force: true });
+        throw err;
+      }
+    } finally {
+      pendingSegmentRestores.delete(key);
+    }
+  })();
+
+  pendingSegmentRestores.set(key, task);
+  return task;
+}
+
 export async function buildMergedSessionMp4(rawCode) {
   const code = normalizeRoomCode(rawCode);
   const session = getSession(code);
@@ -345,6 +530,9 @@ export async function buildMergedSessionMp4(rawCode) {
   const merged = buildMergedSessionWav(code);
   if (merged) {
     const mp4Buffer = await convertWavBufferToMp4(merged.buffer);
+    persistMergedSegmentTimings(code, merged.segmentTimings);
+    // Invalidate any older cached cloud MP4 so future slices use fresh audio
+    fs.rmSync(path.join(AUDIO_DIR, code, '_cloud_merged.mp4'), { force: true });
     // Keep cloud backup fresh in background
     queueSessionMp4Upload(code, mp4Buffer);
     return {
@@ -373,6 +561,8 @@ export async function backupSessionAudioToCloud(rawCode) {
   if (!merged) return false;
   try {
     const mp4Buffer = await convertWavBufferToMp4(merged.buffer);
+    persistMergedSegmentTimings(code, merged.segmentTimings);
+    fs.rmSync(path.join(AUDIO_DIR, code, '_cloud_merged.mp4'), { force: true });
     queueSessionMp4Upload(code, mp4Buffer);
     return true;
   } catch (err) {

@@ -628,7 +628,14 @@ async function retranslateSegment(segment, { silent = false } = {}) {
       draftHint: segment.english
     });
   } catch (err) {
-    if (!silent) showToast(`重新轉譯失敗：${err.message}`);
+    if (!silent) {
+      const msg = String(err?.message || '');
+      if (msg.includes('404')) {
+        showToast('找不到此段落原音檔（此場次可能尚未完成雲端備份，請回原錄音裝置重新轉譯）');
+      } else {
+        showToast(`重新轉譯失敗：${msg}`);
+      }
+    }
     return false;
   }
 }

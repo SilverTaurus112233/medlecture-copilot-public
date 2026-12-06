@@ -279,3 +279,29 @@ test('Merged session audio export combines recorded WAV segments into a playable
   wsHub.closeAll();
   await new Promise((resolve) => server.close(resolve));
 });
+
+test('computeSegmentSliceWindow resolves exact merged timings and legacy cumulative fallback', async () => {
+  const { computeSegmentSliceWindow } = await import('../server/sessionStore.js');
+
+  const exactSession = {
+    segments: [
+      { id: 's1', startTimeMs: 0, endTimeMs: 4000, audioUrl: '/api/sessions/TEST/audio/s1.wav', mergedOffsetMs: 0, mergedDurationMs: 3800 },
+      { id: 's2', startTimeMs: 30000, endTimeMs: 35000, audioUrl: '/api/sessions/TEST/audio/s2.wav', mergedOffsetMs: 4000, mergedDurationMs: 5100 }
+    ]
+  };
+  const winExact = computeSegmentSliceWindow(exactSession, 's2.wav');
+  assert.deepEqual(winExact, { startMs: 4000, durationMs: 5100, estimated: false });
+
+  const legacySession = {
+    segments: [
+      { id: 'l1', startTimeMs: 0, endTimeMs: 4000, audioUrl: '/api/sessions/OLD/audio/l1.wav' },
+      { id: 'l2', startTimeMs: 30000, endTimeMs: 35000, audioUrl: '/api/sessions/OLD/audio/l2.wav' }
+    ]
+  };
+  const winLegacy = computeSegmentSliceWindow(legacySession, 'l2.wav');
+  // l1 (4000ms) + 200ms silence = 4200ms; padded 250ms before and 500ms after
+  assert.deepEqual(winLegacy, { startMs: 3950, durationMs: 5750, estimated: true });
+
+  assert.equal(computeSegmentSliceWindow(exactSession, 'missing.wav'), null);
+});
+

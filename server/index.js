@@ -10,6 +10,7 @@ import {
   persistSession,
   saveAudioChunk,
   getAudioFilePath,
+  restoreSegmentWavFromCloud,
   buildMergedSessionWav,
   buildMergedSessionMp4,
   convertWavBufferToMp4,
@@ -615,10 +616,19 @@ export function createAppServer() {
         return sendJson(res, 200, { segment, audioUrl, delegated });
       }
 
-      // Serve stored WAV audio chunk
+      // Serve stored WAV audio chunk (auto-restoring slice from cloud MP4 after Render restart)
       const audioGetMatch = /^\/api\/sessions\/([a-zA-Z0-9-]+)\/audio\/([a-zA-Z0-9_.-]+)$/.exec(pathname);
       if (audioGetMatch && req.method === 'GET') {
-        const filePath = getAudioFilePath(audioGetMatch[1], audioGetMatch[2]);
+        let filePath = getAudioFilePath(audioGetMatch[1], audioGetMatch[2]);
+        if (!filePath) {
+          try {
+            filePath = await restoreSegmentWavFromCloud(audioGetMatch[1], audioGetMatch[2]);
+          } catch (err) {
+            if (err?.code !== 'ENOENT') {
+              console.error('[AudioRestore] Slice from cloud MP4 failed:', err?.message || err);
+            }
+          }
+        }
         if (!filePath) return sendJson(res, 404, { error: 'Audio not found' });
         return serveFileWithRanges(req, res, filePath, 'audio/wav');
       }

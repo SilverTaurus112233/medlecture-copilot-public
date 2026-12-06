@@ -2058,7 +2058,8 @@ function init() {
   updateResponsiveChrome();
   window.addEventListener('resize', updateResponsiveChrome);
 
-  const initialRoom = urlRoom || localStorage.getItem(STORAGE_KEYS.roomCode) || '';
+  // Default to a brand-new session on fresh open; keep ?room=... for QR pairing and in-session reloads
+  const initialRoom = urlRoom || '';
   syncClient.connect({
     roomCode: initialRoom,
     deviceLabel: state.deviceLabel,

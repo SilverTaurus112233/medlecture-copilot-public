@@ -119,7 +119,8 @@ export class RoomSyncClient {
   switchRoom(newRoomCode, initialMeta = null) {
     this.roomCode = newRoomCode;
     this.initialMeta = initialMeta;
-    if (this.connected) {
+    const sent =
+      this.connected &&
       this.send({
         type: 'JOIN_ROOM',
         deviceId: this.deviceId,
@@ -129,7 +130,7 @@ export class RoomSyncClient {
         hasApiKey: this.hasApiKey,
         initialMeta
       });
-    } else {
+    if (!sent) {
       this.openSocket();
     }
   }

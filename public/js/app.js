@@ -271,6 +271,9 @@ const syncClient = new RoomSyncClient({
           audioEngine.setBaseElapsedMs(state.session.elapsedMs || 0);
           syncUrlQueryRoom(state.session.roomCode);
           renderAll();
+          if (el('railPaneSessions')?.classList.contains('active')) {
+            loadRecentSessionsList();
+          }
         }
         if (msg.peers) {
           state.peers = msg.peers;
@@ -1698,9 +1701,48 @@ function updateSyncModalContent() {
     .join('');
 }
 
+async function switchToSession(roomCode, { closeDrawer = true } = {}) {
+  const cleanCode = String(roomCode || '').replace(/[^a-zA-Z0-9]/g, '').toUpperCase();
+  if (!cleanCode) return null;
+  if (audioEngine.isRecording) {
+    await audioEngine.stop();
+  }
+  const res = await fetch(`/api/sessions/${encodeURIComponent(cleanCode)}`, {
+    cache: 'no-store'
+  });
+  if (!res.ok) {
+    throw new Error(`HTTP ${res.status}`);
+  }
+  const data = await res.json();
+  if (!data?.session) {
+    throw new Error('場次資料無效');
+  }
+  state.session = data.session;
+  state.activeEditSegmentId = null;
+  state.editDraft = null;
+  state.activeNoteSegmentId = null;
+  state.noteDraft = null;
+  state.noteLockedMs = null;
+  localStorage.setItem(STORAGE_KEYS.roomCode, state.session.roomCode);
+  audioEngine.setBaseElapsedMs(state.session.elapsedMs || 0);
+  syncUrlQueryRoom(state.session.roomCode);
+  renderAll();
+  const stream = el('timelineStream');
+  if (stream) stream.scrollTop = 0;
+
+  // Also switch WebSocket room for real-time dual-device sync (reconnects if WS dropped)
+  syncClient.switchRoom(state.session.roomCode);
+
+  if (closeDrawer) {
+    el('sideRail')?.classList.remove('mobile-drawer-open');
+  }
+  loadRecentSessionsList();
+  return state.session;
+}
+
 async function loadRecentSessionsList() {
   try {
-    const res = await fetch('/api/sessions');
+    const res = await fetch('/api/sessions', { cache: 'no-store' });
     const data = await res.json();
     const banner = el('cloudSyncStatusBanner');
     if (banner) {
@@ -1745,11 +1787,19 @@ async function loadRecentSessionsList() {
         </div>
       `;
 
-      row.querySelector('[data-action="load"]')?.addEventListener('click', () => {
-        if (!isCurrent) {
-          syncClient.switchRoom(s.roomCode);
-          el('sideRail')?.classList.remove('mobile-drawer-open');
-          showToast(`已切換至場次 ${s.displayCode}`);
+      row.querySelector('[data-action="load"]')?.addEventListener('click', async (ev) => {
+        if (isCurrent) return;
+        const loadBtn = ev.currentTarget;
+        const origText = loadBtn.textContent;
+        loadBtn.disabled = true;
+        loadBtn.textContent = '載入中...';
+        try {
+          const loaded = await switchToSession(s.roomCode, { closeDrawer: true });
+          showToast(`已切換至場次 ${loaded?.displayCode || s.displayCode}`);
+        } catch (err) {
+          loadBtn.disabled = false;
+          loadBtn.textContent = origText;
+          showToast(`切換場次失敗：${err.message || '請稍後再試'}`);
         }
       });
 
@@ -2686,6 +2736,11 @@ function init() {
     });
     const data = await res.json();
     if (data.session?.roomCode) {
+      state.session = data.session;
+      localStorage.setItem(STORAGE_KEYS.roomCode, state.session.roomCode);
+      audioEngine.setBaseElapsedMs(0);
+      syncUrlQueryRoom(state.session.roomCode);
+      renderAll();
       syncClient.switchRoom(data.session.roomCode);
       el('sideRail')?.classList.remove('mobile-drawer-open');
       loadRecentSessionsList();
@@ -2762,14 +2817,18 @@ function init() {
     window.open(getCompanionPairingUrl(), '_blank');
   });
 
-  el('joinRoomForm').addEventListener('submit', (e) => {
+  el('joinRoomForm').addEventListener('submit', async (e) => {
     e.preventDefault();
     const code = el('joinRoomInput').value.trim();
     if (!code) return;
-    syncClient.switchRoom(code);
-    el('joinRoomInput').value = '';
-    el('syncModalBackdrop').classList.add('hidden');
-    showToast(`正在連線至同步房號 ${code.toUpperCase()}...`);
+    try {
+      const loaded = await switchToSession(code, { closeDrawer: true });
+      el('joinRoomInput').value = '';
+      el('syncModalBackdrop').classList.add('hidden');
+      showToast(`已連線至同步房號 ${loaded?.displayCode || code.toUpperCase()}`);
+    } catch (err) {
+      showToast(`加入房號失敗：${err.message || '請稍後再試'}`);
+    }
   });
 
   el('btnShareKeyToPeers').addEventListener('click', () => {

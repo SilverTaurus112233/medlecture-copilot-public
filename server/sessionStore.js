@@ -748,6 +748,7 @@ export function listRecentSessions() {
         noteCount: data.notes?.length || 0,
         slideCount: data.slides?.length || 0,
         elapsedMs: data.elapsedMs || 0,
+        createdAt: data.createdAt,
         updatedAt: data.updatedAt
       });
     } catch {

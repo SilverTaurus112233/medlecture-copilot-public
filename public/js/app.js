@@ -1021,9 +1021,37 @@ function renderInterimBar(text) {
   span.innerHTML = `${icon('mic', 'icon-sm')} <span>即時聽寫：${escapeHtml(text)}</span>`;
 }
 
+function formatSessionTimeMeta(createdAt, updatedAt) {
+  const cShort = formatShortDateTime(createdAt);
+  const uShort = formatShortDateTime(updatedAt);
+  const cFull = formatFullDateTime(createdAt);
+  const uFull = formatFullDateTime(updatedAt);
+
+  let label = '';
+  if (cShort && uShort && cShort !== uShort) {
+    label = `建 ${cShort} · 更 ${uShort}`;
+  } else if (cShort) {
+    label = `建 ${cShort}`;
+  } else if (uShort) {
+    label = `更 ${uShort}`;
+  }
+
+  const tooltipParts = [];
+  if (cFull) tooltipParts.push(`建立：${cFull}`);
+  if (uFull) tooltipParts.push(`更新：${uFull}`);
+  return { label, tooltip: tooltipParts.join(' ｜ ') };
+}
+
 function renderSessionMetaInputs() {
   if (document.activeElement !== el('lectureTitleInput')) {
     el('lectureTitleInput').value = state.session.title || '';
+  }
+  const timeMetaEl = el('lectureTimeMeta');
+  if (timeMetaEl) {
+    const { label, tooltip } = formatSessionTimeMeta(state.session.createdAt, state.session.updatedAt);
+    timeMetaEl.textContent = label;
+    timeMetaEl.title = tooltip;
+    timeMetaEl.hidden = !label;
   }
   if (document.activeElement !== el('speakerInput')) {
     el('speakerInput').value = state.session.speaker || '';
@@ -1797,15 +1825,23 @@ async function loadRecentSessionsList() {
       row.className = 'peer-row';
       row.style.gap = '10px';
       const isCurrent = s.roomCode === state.session.roomCode;
-      const sessionTime = formatShortDateTime(s.updatedAt || s.createdAt);
+      const { label: sessionTimeLabel, tooltip: sessionTimeTooltip } = formatSessionTimeMeta(
+        s.createdAt,
+        s.updatedAt
+      );
       row.innerHTML = `
         <div style="min-width:0;flex:1;">
           <div style="font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">
             ${escapeHtml(s.title)}
           </div>
-          <div style="font-size:0.75rem;color:var(--text-muted);font-family:var(--font-mono);">
-            房號 ${escapeHtml(s.displayCode)}${sessionTime ? ` ｜ ${sessionTime}` : ''} ｜ ${s.segmentCount} 段・${s.slideCount} 圖・${s.noteCount} 筆記
+          <div style="font-size:0.75rem;color:var(--text-muted);font-family:var(--font-mono);" title="${escapeHtml(sessionTimeTooltip)}">
+            房號 ${escapeHtml(s.displayCode)} ｜ ${s.segmentCount} 段・${s.slideCount} 圖・${s.noteCount} 筆記
           </div>
+          ${
+            sessionTimeLabel
+              ? `<div style="font-size:0.71rem;color:var(--text-muted);font-family:var(--font-mono);margin-top:2px;" title="${escapeHtml(sessionTimeTooltip)}">${escapeHtml(sessionTimeLabel)}</div>`
+              : ''
+          }
         </div>
         <div style="display:flex;align-items:center;gap:6px;flex-shrink:0;">
           <button type="button" class="btn btn-sm btn-subtle" data-action="rename" title="重新命名此場次">

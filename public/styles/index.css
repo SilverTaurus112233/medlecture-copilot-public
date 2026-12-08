@@ -270,9 +270,18 @@ i[data-icon] {
   white-space: nowrap;
 }
 
+.lecture-title-row {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 2px 10px;
+  min-width: 0;
+}
+
 .lecture-title-input {
-  width: 100%;
-  max-width: 500px;
+  flex: 1 1 200px;
+  min-width: 140px;
+  max-width: 460px;
   background: transparent;
   border: 1px solid transparent;
   border-radius: var(--radius-xs);
@@ -287,6 +296,15 @@ i[data-icon] {
   overflow: hidden;
   text-overflow: ellipsis;
   transition: border-color 0.15s ease, background-color 0.15s ease;
+}
+
+.lecture-time-meta {
+  font-family: var(--font-mono);
+  font-size: 0.7rem;
+  font-weight: 500;
+  color: var(--text-muted);
+  white-space: nowrap;
+  letter-spacing: 0.01em;
 }
 
 .lecture-title-input:hover,

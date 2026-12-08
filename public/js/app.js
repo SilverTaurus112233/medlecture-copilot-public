@@ -973,6 +973,7 @@ function updateRecordingControlsUi() {
   const micBtn = el('btnRecordMic');
   const tabBtn = el('btnRecordTab');
   const flushBtn = el('btnFlushChunk');
+  const demoBtn = el('btnRunDemo');
 
   if (audioEngine.isRecording) {
     micBtn.innerHTML = `${icon('stop')}<span>停止收音</span>`;
@@ -993,6 +994,15 @@ function updateRecordingControlsUi() {
     micBtn.title = '開始現場收音';
     tabBtn.disabled = false;
     flushBtn.hidden = true;
+  }
+
+  if (demoBtn) {
+    const isBusy = state.demoRunning || audioEngine.isRecording || state.session.isRecording;
+    demoBtn.disabled = isBusy;
+    demoBtn.title =
+      audioEngine.isRecording || state.session.isRecording
+        ? '錄音進行中已鎖定「實況演練」，避免干擾正式會議'
+        : '播放模擬臨床試驗演講，立即體驗雙機同步、原音回放與投影片解析';
   }
 }
 
@@ -1884,12 +1894,52 @@ async function loadRecentSessionsList() {
 // Interactive Demo Rehearsal
 async function runDemoLecture() {
   if (state.demoRunning) return;
+  if (audioEngine.isRecording || state.session.isRecording) {
+    showToast('目前正在錄音中，已鎖定「實況演練」避免干擾正式會議');
+    return;
+  }
+
+  const hasContent =
+    (state.session.segments?.length || 0) > 0 ||
+    (state.session.slides?.length || 0) > 0 ||
+    (state.session.notes?.length || 0) > 0;
+
+  if (hasContent) {
+    const ok = await showConfirmDialog({
+      title: '在全新場次開始實況演練？',
+      message:
+        '目前場次已有演講紀錄、投影片或筆記。\n\n為避免覆寫標題或混入示範卡片，系統將自動為您建立一個「獨立的全新演練場次」，您原本的紀錄與錄音會完整保留在「場次管理」中。',
+      confirmText: '開新場次演練',
+      danger: false
+    });
+    if (!ok) return;
+  }
+
   state.demoRunning = true;
-  el('btnRunDemo').disabled = true;
+  updateRecordingControlsUi();
 
   try {
     const spec = getSpecialtyById('oncology');
     const mergedKw = Array.from(new Set([...spec.keywords, 'KEYNOTE-189', 'Pemetrexed-Platinum']));
+
+    if (hasContent) {
+      const createRes = await fetch('/api/sessions', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title: DEMO_LECTURE_META.title,
+          speaker: DEMO_LECTURE_META.speaker,
+          specialty: DEMO_LECTURE_META.specialty,
+          abstractText: DEMO_LECTURE_META.abstractText,
+          keywords: mergedKw
+        })
+      });
+      if (!createRes.ok) throw new Error(`無法建立獨立演練場次 (HTTP ${createRes.status})`);
+      const created = await createRes.json();
+      if (!created?.session?.roomCode) throw new Error('建立演練場次失敗');
+      await switchToSession(created.session.roomCode, { closeDrawer: true });
+    }
+
     syncClient.send({
       type: 'SESSION_META_UPDATE',
       patch: {
@@ -1998,7 +2048,7 @@ async function runDemoLecture() {
     showToast(`演練執行錯誤：${err.message}`);
   } finally {
     state.demoRunning = false;
-    el('btnRunDemo').disabled = false;
+    updateRecordingControlsUi();
   }
 }
 

@@ -1029,17 +1029,17 @@ function formatSessionTimeMeta(createdAt, updatedAt) {
 
   let label = '';
   if (cShort && uShort && cShort !== uShort) {
-    label = `建 ${cShort} · 更 ${uShort}`;
+    label = `Created ${cShort} · Updated ${uShort}`;
   } else if (cShort) {
-    label = `建 ${cShort}`;
+    label = `Created ${cShort}`;
   } else if (uShort) {
-    label = `更 ${uShort}`;
+    label = `Updated ${uShort}`;
   }
 
   const tooltipParts = [];
-  if (cFull) tooltipParts.push(`建立：${cFull}`);
-  if (uFull) tooltipParts.push(`更新：${uFull}`);
-  return { label, tooltip: tooltipParts.join(' ｜ ') };
+  if (cFull) tooltipParts.push(`Created: ${cFull}`);
+  if (uFull) tooltipParts.push(`Updated: ${uFull}`);
+  return { label, tooltip: tooltipParts.join(' | ') };
 }
 
 function renderSessionMetaInputs() {

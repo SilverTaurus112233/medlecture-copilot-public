@@ -20,6 +20,9 @@ import { RoomSyncClient, compressImageToDataUrl, urlToBase64 } from './syncClien
 import { renderQrSvg } from './qrcode.js';
 import {
   formatTimestamp,
+  formatWallClock,
+  formatShortDateTime,
+  formatFullDateTime,
   buildMarkdownReport,
   downloadTextFile,
   exportWordDocument
@@ -1182,10 +1185,11 @@ function createSegmentCardEl(seg, segNotes) {
           ? icon('question', 'icon-sm')
           : icon('note', 'icon-sm');
       const tagText = n.tag === 'pearl' ? '重點' : n.tag === 'question' ? '待查' : '筆記';
+      const noteWall = formatWallClock(n.createdAt, { withSeconds: false });
       return `
         <div class="inline-note-chip tag-${escapeHtml(n.tag || 'note')}" data-note-id="${escapeHtml(n.id)}">
           <div class="note-chip-content">
-            <span class="note-tag-badge">${tagIcon}<span>${tagText} · ${formatTimestamp(n.timestampMs)}</span></span>
+            <span class="note-tag-badge" title="${escapeHtml(formatFullDateTime(n.createdAt))}">${tagIcon}<span>${tagText} · ${formatTimestamp(n.timestampMs)}${noteWall ? ` · ${noteWall}` : ''}</span></span>
             <span>${escapeHtml(n.text)}</span>
           </div>
           <button type="button" class="icon-flag-btn btn-del-note" data-note-id="${escapeHtml(n.id)}" title="刪除此筆記">${icon('x', 'icon-sm')}</button>
@@ -1193,6 +1197,9 @@ function createSegmentCardEl(seg, segNotes) {
       `;
     })
     .join('');
+
+  const segWallClock = formatWallClock(seg.createdAt);
+  const segWallTitle = formatFullDateTime(seg.createdAt);
 
   const draftZh = isEditing ? (state.editDraft?.zhTw ?? seg.zhTw ?? '') : '';
   const draftEn = isEditing ? (state.editDraft?.english ?? seg.english ?? '') : '';
@@ -1248,14 +1255,17 @@ function createSegmentCardEl(seg, segNotes) {
 
   article.innerHTML = `
     <div class="ts-column">
-      <button
-        type="button"
-        class="ts-replay-btn${isPlaying ? ' playing' : ''}"
-        ${seg.hasAudio ? '' : 'disabled'}
-        title="${seg.hasAudio ? '點擊回放此句大師原音（不中斷現場收音）' : '此段落無原音檔'}"
-      >
-        ${replayLabel}
-      </button>
+      <div class="ts-primary-group">
+        <button
+          type="button"
+          class="ts-replay-btn${isPlaying ? ' playing' : ''}"
+          ${seg.hasAudio ? '' : 'disabled'}
+          title="${seg.hasAudio ? '點擊回放此句大師原音（不中斷現場收音）' : '此段落無原音檔'}"
+        >
+          ${replayLabel}
+        </button>
+        ${segWallClock ? `<span class="ts-wallclock" title="現實時間：${escapeHtml(segWallTitle)}">${segWallClock}</span>` : ''}
+      </div>
       <div class="seg-QuickFlags">
         <button type="button" class="icon-flag-btn btn-star${seg.starred ? ' active-star' : ''}" title="標記為臨床重點 (Clinical Pearl)">${icon('star', 'icon-sm')}</button>
         <button type="button" class="icon-flag-btn btn-qflag${seg.questionFlag ? ' active-question' : ''}" title="標記為待查證問題">${icon('question', 'icon-sm')}</button>
@@ -1455,9 +1465,15 @@ function createSlideCardEl(slide) {
     .map((t) => `<span class="med-term">${escapeHtml(t)}</span>`)
     .join(' ');
 
+  const slideWallClock = formatWallClock(slide.createdAt);
+  const slideWallTitle = formatFullDateTime(slide.createdAt);
+
   article.innerHTML = `
     <div class="ts-column">
-      <span class="ts-static">${icon('camera', 'icon-sm')}<span>${formatTimestamp(slide.timestampMs)}</span></span>
+      <div class="ts-primary-group">
+        <span class="ts-static">${icon('camera', 'icon-sm')}<span>${formatTimestamp(slide.timestampMs)}</span></span>
+        ${slideWallClock ? `<span class="ts-wallclock" title="現實時間：${escapeHtml(slideWallTitle)}">${slideWallClock}</span>` : ''}
+      </div>
       <button type="button" class="icon-flag-btn btn-del-slide" title="移除此投影片">${icon('x', 'icon-sm')}</button>
     </div>
     <div class="item-body">
@@ -1537,9 +1553,15 @@ function createStandaloneNoteEl(note) {
       : icon('note', 'icon-sm');
   const tagText = note.tag === 'pearl' ? '臨床重點' : note.tag === 'question' ? '待查問題' : '筆記';
 
+  const noteWallClock = formatWallClock(note.createdAt);
+  const noteWallTitle = formatFullDateTime(note.createdAt);
+
   article.innerHTML = `
     <div class="ts-column">
-      <span class="ts-static">${formatTimestamp(note.timestampMs)}</span>
+      <div class="ts-primary-group">
+        <span class="ts-static">${formatTimestamp(note.timestampMs)}</span>
+        ${noteWallClock ? `<span class="ts-wallclock" title="現實時間：${escapeHtml(noteWallTitle)}">${noteWallClock}</span>` : ''}
+      </div>
     </div>
     <div class="item-body">
       <div class="inline-note-chip tag-${escapeHtml(note.tag || 'note')}">
@@ -1775,13 +1797,14 @@ async function loadRecentSessionsList() {
       row.className = 'peer-row';
       row.style.gap = '10px';
       const isCurrent = s.roomCode === state.session.roomCode;
+      const sessionTime = formatShortDateTime(s.updatedAt || s.createdAt);
       row.innerHTML = `
         <div style="min-width:0;flex:1;">
           <div style="font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">
             ${escapeHtml(s.title)}
           </div>
           <div style="font-size:0.75rem;color:var(--text-muted);font-family:var(--font-mono);">
-            房號 ${escapeHtml(s.displayCode)} ｜ ${s.segmentCount} 段・${s.slideCount} 圖・${s.noteCount} 筆記
+            房號 ${escapeHtml(s.displayCode)}${sessionTime ? ` ｜ ${sessionTime}` : ''} ｜ ${s.segmentCount} 段・${s.slideCount} 圖・${s.noteCount} 筆記
           </div>
         </div>
         <div style="display:flex;align-items:center;gap:6px;flex-shrink:0;">

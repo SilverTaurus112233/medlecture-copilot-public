@@ -9,6 +9,44 @@ export function formatTimestamp(ms) {
   return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
 }
 
+export function formatWallClock(iso, { withSeconds = true } = {}) {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mm = String(d.getMinutes()).padStart(2, '0');
+  if (!withSeconds) return `${hh}:${mm}`;
+  const ss = String(d.getSeconds()).padStart(2, '0');
+  return `${hh}:${mm}:${ss}`;
+}
+
+export function formatShortDateTime(iso) {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  const mo = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mm = String(d.getMinutes()).padStart(2, '0');
+  return `${mo}/${day} ${hh}:${mm}`;
+}
+
+export function formatFullDateTime(iso) {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  const yyyy = d.getFullYear();
+  const mo = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${yyyy}/${mo}/${day} ${formatWallClock(iso)}`;
+}
+
+function formatCombinedTimestamp(ms, iso) {
+  const elapsed = formatTimestamp(ms);
+  const wall = formatWallClock(iso);
+  return wall ? `${elapsed} · ${wall}` : elapsed;
+}
+
 function escapeHtml(str) {
   return String(str || '')
     .replace(/&/g, '&amp;')
@@ -70,7 +108,7 @@ export function buildMarkdownReport(session) {
     lines.push('');
     for (const n of session.notes) {
       const icon = n.tag === 'pearl' ? '⭐' : n.tag === 'question' ? '❓' : '📝';
-      lines.push(`- **[${formatTimestamp(n.timestampMs)}] ${icon}** ${n.text}`);
+      lines.push(`- **[${formatCombinedTimestamp(n.timestampMs, n.createdAt)}] ${icon}** ${n.text}`);
     }
     lines.push('');
   }
@@ -88,18 +126,18 @@ export function buildMarkdownReport(session) {
     if (ev.kind === 'segment') {
       const s = ev.data;
       const flags = `${s.starred ? ' ⭐重點' : ''}${s.questionFlag ? ' ❓待確認' : ''}`;
-      lines.push(`### [${formatTimestamp(s.startTimeMs)}]${flags}`);
+      lines.push(`### [${formatCombinedTimestamp(s.startTimeMs, s.createdAt)}]${flags}`);
       lines.push(`> ${s.english}`);
       lines.push('');
       lines.push(s.zhTw || '');
       const linkedNotes = (session.notes || []).filter((n) => n.segmentId === s.id);
       for (const ln of linkedNotes) {
-        lines.push(`- 📝 **筆記 (${formatTimestamp(ln.timestampMs)})**：${ln.text}`);
+        lines.push(`- 📝 **筆記 (${formatCombinedTimestamp(ln.timestampMs, ln.createdAt)})**：${ln.text}`);
       }
       lines.push('');
     } else {
       const sl = ev.data;
-      lines.push(`### [${formatTimestamp(sl.timestampMs)}] 📸 投影片：${sl.title || 'Slide'}`);
+      lines.push(`### [${formatCombinedTimestamp(sl.timestampMs, sl.createdAt)}] 📸 投影片：${sl.title || 'Slide'}`);
       if (sl.keyPoints?.length) {
         for (const kp of sl.keyPoints) {
           lines.push(`- ${kp}`);
@@ -207,7 +245,7 @@ export async function exportWordDocument(session) {
         const s = ev.data;
         return `<div style="margin-bottom:12pt;padding-bottom:8pt;border-bottom:1px solid #d8e2ea;">
           <p style="margin:0 0 3pt 0;color:#0e6f73;font-family:Consolas,monospace;font-weight:bold;">
-            [${formatTimestamp(s.startTimeMs)}] ${s.starred ? '★ 重點標記' : ''} ${s.questionFlag ? '？ 待確認' : ''}
+            [${formatCombinedTimestamp(s.startTimeMs, s.createdAt)}] ${s.starred ? '★ 重點標記' : ''} ${s.questionFlag ? '？ 待確認' : ''}
           </p>
           <p style="margin:0 0 4pt 0;color:#475569;font-size:9.5pt;">${escapeHtml(s.english)}</p>
           <p style="margin:0;color:#0f172a;font-size:11pt;font-weight:500;">${escapeHtml(s.zhTw)}</p>
@@ -217,7 +255,7 @@ export async function exportWordDocument(session) {
       const imgUri = slideDataMap.get(sl.id);
       return `<div style="margin:14pt 0;padding:10pt;background:#f8fafc;border:1px solid #cbd5e1;">
         <p style="margin:0 0 6pt 0;font-weight:bold;color:#0f172a;">
-          [${formatTimestamp(sl.timestampMs)}] 投影片：${escapeHtml(sl.title)}
+          [${formatCombinedTimestamp(sl.timestampMs, sl.createdAt)}] 投影片：${escapeHtml(sl.title)}
         </p>
         ${imgUri ? `<img src="${imgUri}" style="max-width:480pt;height:auto;display:block;margin-bottom:6pt;" />` : ''}
         ${

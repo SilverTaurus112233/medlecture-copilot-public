@@ -260,7 +260,14 @@ async function commitFullTreeAndUpdateRef({ cfg, headSha, treeEntries, message, 
   return newCommit.sha;
 }
 
-export function queueSessionMp4Upload(roomCode, mp4Buffer) {
+export function shouldBlockMp4Overwrite(existingBytes, nextBytes, { forceOverwrite = false } = {}) {
+  if (forceOverwrite) return false;
+  if (!Number.isFinite(existingBytes) || existingBytes <= 0) return false;
+  if (!Number.isFinite(nextBytes) || nextBytes <= 0) return true;
+  return nextBytes < Math.floor(existingBytes * 0.9);
+}
+
+export function queueSessionMp4Upload(roomCode, mp4Buffer, { forceOverwrite = false } = {}) {
   if (!isCloudSyncEnabled() || !mp4Buffer?.length) return;
   if (mp4Buffer.length > MAX_SINGLE_AUDIO_BYTES) {
     console.warn(
@@ -273,6 +280,16 @@ export function queueSessionMp4Upload(roomCode, mp4Buffer) {
     const { cfg, headSha, blobs } = await getBranchHeadAndTree();
     const audioIndex = await readAudioIndexFromBlobs(blobs);
     const targetPath = `audio/${roomCode}.mp4`;
+
+    // Guard against accidentally overwriting a full cloud recording with a partial post-restart slice
+    const existingBlob = blobs.find((b) => b.path === targetPath);
+    const existingSize = existingBlob?.size || audioIndex[roomCode]?.size || 0;
+    if (shouldBlockMp4Overwrite(existingSize, mp4Buffer.length, { forceOverwrite })) {
+      console.warn(
+        `[CloudSync] Blocked smaller MP4 overwrite for ${roomCode}: new ${mp4Buffer.length} bytes < 90% of existing ${existingSize} bytes`
+      );
+      return;
+    }
 
     const mp4Sha = await createGitBlob(mp4Buffer);
     const nowIso = new Date().toISOString();

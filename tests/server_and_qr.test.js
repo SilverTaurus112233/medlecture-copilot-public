@@ -305,3 +305,23 @@ test('computeSegmentSliceWindow resolves exact merged timings and legacy cumulat
   assert.equal(computeSegmentSliceWindow(exactSession, 'missing.wav'), null);
 });
 
+test('shouldBlockMp4Overwrite and parseFfmpegDurationMs protect cloud MP4 backups and post-restart stitching', async () => {
+  const { shouldBlockMp4Overwrite } = await import('../server/cloudSync.js');
+  const { parseFfmpegDurationMs } = await import('../server/sessionStore.js');
+
+  // Layer 1: block shrinking overwrite (e.g., 55 KB demo replacing 9.85 MB lecture)
+  assert.equal(shouldBlockMp4Overwrite(9849399, 55687), true);
+  assert.equal(shouldBlockMp4Overwrite(1000000, 899999), true);
+  // Allow equal, larger, or >= 90% size, or initial upload, or explicit forceOverwrite
+  assert.equal(shouldBlockMp4Overwrite(1000000, 900000), false);
+  assert.equal(shouldBlockMp4Overwrite(1000000, 1250000), false);
+  assert.equal(shouldBlockMp4Overwrite(0, 55687), false);
+  assert.equal(shouldBlockMp4Overwrite(9849399, 55687, { forceOverwrite: true }), false);
+
+  // Layer 2: parse ffmpeg stderr duration accurately
+  assert.equal(parseFfmpegDurationMs('  Duration: 00:40:12.50, start: 0.000000'), (40 * 60 + 12.5) * 1000);
+  assert.equal(parseFfmpegDurationMs('  Duration: 01:05:00.25, bitrate: 48 kb/s'), (3600 + 300 + 0.25) * 1000);
+  assert.equal(parseFfmpegDurationMs('no duration here'), null);
+});
+
+

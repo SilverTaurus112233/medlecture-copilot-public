@@ -2151,9 +2151,16 @@ function init() {
     el('btnRecordTab').hidden = true;
   }
 
-  // Responsive mobile rail button visibility
+  // Responsive mobile sub-page button visibility (3 independent entries on <= 980px)
   const updateResponsiveChrome = () => {
-    el('btnToggleMobileRail').hidden = window.innerWidth > 980 || state.viewMode === 'companion';
+    const hideMobileBtns = window.innerWidth > 980 || state.viewMode === 'companion';
+    for (const id of ['btnMobileVocab', 'btnMobileSummary', 'btnMobileSessions']) {
+      const btn = el(id);
+      if (btn) btn.hidden = hideMobileBtns;
+    }
+    if (window.innerWidth > 980) {
+      el('sideRail')?.classList.remove('mobile-drawer-open');
+    }
   };
   updateResponsiveChrome();
   window.addEventListener('resize', updateResponsiveChrome);
@@ -2303,12 +2310,40 @@ function init() {
     updateResponsiveChrome();
   });
 
-  el('btnToggleMobileRail').addEventListener('click', () => {
-    el('sideRail').classList.toggle('mobile-drawer-open');
-  });
+  const MOBILE_RAIL_TITLES = {
+    vocab: '詞庫預載',
+    summary: '總結 & 匯出',
+    sessions: '場次管理'
+  };
+
+  const activateRailTab = (tab) => {
+    document.querySelectorAll('.rail-tab-btn').forEach((b) => {
+      b.classList.toggle('active', b.dataset.tab === tab);
+    });
+    document.querySelectorAll('.rail-pane').forEach((p) => p.classList.remove('active'));
+    if (tab === 'vocab') el('railPaneVocab')?.classList.add('active');
+    if (tab === 'summary') el('railPaneSummary')?.classList.add('active');
+    if (tab === 'sessions') {
+      el('railPaneSessions')?.classList.add('active');
+      loadRecentSessionsList();
+    }
+    const titleEl = el('mobileRailTitle');
+    if (titleEl && MOBILE_RAIL_TITLES[tab]) {
+      titleEl.textContent = MOBILE_RAIL_TITLES[tab];
+    }
+  };
+
+  const openMobileRailPage = (tab) => {
+    activateRailTab(tab);
+    el('sideRail')?.classList.add('mobile-drawer-open');
+  };
+
+  el('btnMobileVocab')?.addEventListener('click', () => openMobileRailPage('vocab'));
+  el('btnMobileSummary')?.addEventListener('click', () => openMobileRailPage('summary'));
+  el('btnMobileSessions')?.addEventListener('click', () => openMobileRailPage('sessions'));
 
   el('btnCloseMobileRail')?.addEventListener('click', () => {
-    el('sideRail').classList.remove('mobile-drawer-open');
+    el('sideRail')?.classList.remove('mobile-drawer-open');
   });
 
   el('btnReloadPage')?.addEventListener('click', () => {
@@ -2448,19 +2483,10 @@ function init() {
     showToast('筆記已同步釘選至筆電時間軸');
   });
 
-  // Right Side Rail Tabs
+  // Right Side Rail Tabs (desktop / wide tablet)
   document.querySelectorAll('.rail-tab-btn').forEach((btn) => {
     btn.addEventListener('click', () => {
-      document.querySelectorAll('.rail-tab-btn').forEach((b) => b.classList.remove('active'));
-      document.querySelectorAll('.rail-pane').forEach((p) => p.classList.remove('active'));
-      btn.classList.add('active');
-      const tab = btn.dataset.tab;
-      if (tab === 'vocab') el('railPaneVocab').classList.add('active');
-      if (tab === 'summary') el('railPaneSummary').classList.add('active');
-      if (tab === 'sessions') {
-        el('railPaneSessions').classList.add('active');
-        loadRecentSessionsList();
-      }
+      activateRailTab(btn.dataset.tab);
     });
   });
 

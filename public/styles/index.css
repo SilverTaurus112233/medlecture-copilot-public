@@ -1711,6 +1711,9 @@ i[data-icon] {
     background: var(--bg-surface);
     flex-shrink: 0;
   }
+  .side-rail.mobile-drawer-open .rail-tabs {
+    display: none;
+  }
   .side-rail.mobile-drawer-open .rail-pane {
     padding: 14px 14px calc(16px + env(safe-area-inset-bottom, 0px));
   }

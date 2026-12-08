@@ -102,9 +102,19 @@
           <span id="syncBtnLabel">雙機同步 (1)</span>
         </button>
 
-        <button id="btnToggleMobileRail" type="button" class="btn btn-subtle" title="詞庫、AI 總結與場次面板" hidden>
-          <i data-icon="panel"></i>
-          <span>詞庫 / 場次</span>
+        <button id="btnMobileVocab" type="button" class="btn btn-subtle" title="開啟詞庫預載獨立頁面" hidden>
+          <i data-icon="book" class="icon-sm"></i>
+          <span>詞庫</span>
+        </button>
+
+        <button id="btnMobileSummary" type="button" class="btn btn-subtle" title="開啟總結與匯出獨立頁面" hidden>
+          <i data-icon="sparkle" class="icon-sm"></i>
+          <span>總結 &amp; 匯出</span>
+        </button>
+
+        <button id="btnMobileSessions" type="button" class="btn btn-subtle" title="開啟場次管理獨立頁面" hidden>
+          <i data-icon="layers" class="icon-sm"></i>
+          <span>場次管理</span>
         </button>
 
         <button id="btnReloadPage" type="button" class="btn btn-subtle btn-icon-only" title="重新整理頁面（載入最新版本或重新同步）" aria-label="重新整理頁面">
@@ -222,7 +232,7 @@
       <!-- Right Column: Context Vocabulary, AI Summary & Export, Session History -->
       <aside class="side-rail" id="sideRail" aria-label="醫學詞庫預載與會後總結">
         <div class="mobile-rail-header">
-          <span style="font-family:var(--font-serif);font-size:0.94rem;font-weight:700;color:var(--text-primary);">詞庫・總結與場次</span>
+          <span id="mobileRailTitle" style="font-family:var(--font-serif);font-size:0.98rem;font-weight:700;color:var(--text-primary);">詞庫預載</span>
           <button id="btnCloseMobileRail" type="button" class="btn btn-primary btn-sm">
             <i data-icon="arrowLeft" class="icon-sm"></i>
             <span>返回演講時間軸</span>

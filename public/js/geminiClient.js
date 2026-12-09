@@ -21,6 +21,13 @@ export const RECOMMENDED_GEMINI_MODELS = [
   }
 ];
 
+export function isGeminiQuotaError(err) {
+  if (!err) return false;
+  if (err.isQuotaError || err.status === 429) return true;
+  const text = String(err.message || err);
+  return /\b429\b|RESOURCE_EXHAUSTED|quota|rate[\s-]?limit|too many requests|exceeded your current quota/i.test(text);
+}
+
 /**
  * Automatically migrates deprecated Dec 2026 model IDs (gemini-2.5-flash / gemini-2.5-pro / gemini-2.5-flash-lite)
  * to their official Google AI Studio replacements.
@@ -110,6 +117,11 @@ async function callGemini({
           const errPayload = await res.json().catch(() => ({}));
           const msg = errPayload?.error?.message || errPayload?.error || `HTTP ${res.status}`;
           const errObj = new Error(`${candidateModel}: ${msg}`);
+          errObj.status = res.status;
+          errObj.isQuotaError =
+            res.status === 429 ||
+            errPayload?.error?.status === 'RESOURCE_EXHAUSTED' ||
+            isGeminiQuotaError(errObj);
 
           // 404 / model restricted -> immediately try next fallback model
           if (res.status === 404 || /deprecated|not found|not supported|no longer available/i.test(msg)) {

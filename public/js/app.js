@@ -9,6 +9,7 @@ import {
 import {
   DEFAULT_GEMINI_MODEL,
   normalizeGeminiModel,
+  isGeminiQuotaError,
   verifyGeminiKey,
   extractAbstractKeywords,
   transcribeAndTranslateChunk,
@@ -56,6 +57,8 @@ const state = {
   noteDraft: null,
   noteLockedMs: null,
   demoRunning: false,
+  quotaAlertShown: false,
+  lastQuotaError: null,
   peers: [],
   session: {
     roomCode: '',
@@ -507,6 +510,27 @@ async function handleRecordedUtterance({
   }
 }
 
+async function showQuotaLimitAlert({ context = 'recording', okCount = 0, remainingCount = 0 } = {}) {
+  let message = '';
+  if (context === 'batch') {
+    message = `目前模型（${state.model}）已達 Google Gemini API 額度或速率上限，已自動停止「全部重譯」。\n\n已完成：${okCount} 項 ｜ 尚餘：${remainingCount} 項（原音皆已安全保存）。\n\n您可前往「設定」更換其他 API Key 或切換模型，或待額度重置後再按「全部重譯」接續。`;
+  } else if (context === 'single') {
+    message = `目前模型（${state.model}）已達 Google Gemini API 額度或速率上限，無法完成此項轉譯（原音已安全保存）。\n\n您可前往「設定」更換其他 API Key 或切換模型，或稍後再重試。`;
+  } else {
+    message = `目前模型（${state.model}）已達 Google Gemini API 額度或速率上限。\n\n別擔心，您的麥克風仍會持續正常錄音並保存所有原音！您可稍後到「設定」更換 API Key／模型，或會後點擊「全部重譯」一次補齊。`;
+  }
+
+  const goSettings = await showConfirmDialog({
+    title: 'Gemini API 已達額度上限',
+    message,
+    confirmText: '前往設定',
+    danger: false
+  });
+  if (goSettings) {
+    openSettingsModal();
+  }
+}
+
 async function executeLocalAudioGemini({
   segmentId,
   startTimeMs,
@@ -514,7 +538,8 @@ async function executeLocalAudioGemini({
   base64Wav,
   audioUrl,
   draftHint,
-  roomCode = state.session.roomCode
+  roomCode = state.session.roomCode,
+  isManualSingle = false
 }) {
   const targetRoomCode = roomCode || state.session.roomCode;
   try {
@@ -569,6 +594,10 @@ async function executeLocalAudioGemini({
     if (targetRoomCode && state.session.roomCode !== targetRoomCode) {
       return false;
     }
+    const isQuota = isGeminiQuotaError(err);
+    if (isQuota) {
+      state.lastQuotaError = err;
+    }
     const existing = state.session.segments.find((s) => s.id === segmentId) || {};
     syncClient.send({
       type: 'SEGMENT_UPSERT',
@@ -578,10 +607,20 @@ async function executeLocalAudioGemini({
         id: segmentId,
         startTimeMs,
         endTimeMs,
-        zhTw: `Gemini 轉譯失敗（${err.message}）— 原音已保存，可點擊「重試轉譯」`,
+        zhTw: isQuota
+          ? `Gemini API 已達額度上限（${err.message}）— 原音已保存，更換金鑰或額度重置後可重試`
+          : `Gemini 轉譯失敗（${err.message}）— 原音已保存，可點擊「重試轉譯」`,
         pendingAi: false
       }
     });
+    if (isQuota && !state.batchRetranslating) {
+      if (isManualSingle) {
+        showQuotaLimitAlert({ context: 'single' });
+      } else if (!state.quotaAlertShown) {
+        state.quotaAlertShown = true;
+        showQuotaLimitAlert({ context: 'recording' });
+      }
+    }
     return false;
   }
 }
@@ -648,7 +687,8 @@ async function retranslateSegment(segment, { silent = false } = {}) {
       base64Wav,
       audioUrl: segment.audioUrl,
       draftHint: segment.english,
-      roomCode: sourceRoomCode
+      roomCode: sourceRoomCode,
+      isManualSingle: !silent
     });
   } catch (err) {
     if (!silent) {
@@ -724,11 +764,13 @@ async function retranslateAllSegments() {
   const sourceRoomCode = state.session.roomCode;
   state.batchRetranslating = true;
   state.batchRetranslateAbort = false;
+  state.lastQuotaError = null;
   const origHtml = btn ? btn.innerHTML : '';
 
   let okCount = 0;
   let failCount = 0;
   let switchedRoom = false;
+  let quotaHit = null;
 
   try {
     for (let i = 0; i < targets.length; i++) {
@@ -740,6 +782,7 @@ async function retranslateAllSegments() {
       if (btn) {
         btn.innerHTML = `${icon('loader', 'icon-sm icon-spin')}<span>重譯中 (${i + 1}/${targets.length}) · 停止</span>`;
       }
+      state.lastQuotaError = null;
       const ok =
         item.kind === 'slide'
           ? await reanalyzeSlide(item.slide, { silent: true })
@@ -751,12 +794,20 @@ async function retranslateAllSegments() {
       if (ok) okCount++;
       else failCount++;
 
+      if (state.lastQuotaError) {
+        quotaHit = state.lastQuotaError;
+        break;
+      }
+
       if (i < targets.length - 1 && !state.batchRetranslateAbort && state.session.roomCode === sourceRoomCode) {
         await new Promise((r) => setTimeout(r, 450));
       }
     }
 
-    if (switchedRoom) {
+    if (quotaHit) {
+      const remainingCount = Math.max(0, targets.length - okCount);
+      showQuotaLimitAlert({ context: 'batch', okCount, remainingCount });
+    } else if (switchedRoom) {
       showToast(`已切換場次，舊場次批次重譯已自動暫停（已完成 ${okCount} 項，事後切回可接續重譯）`, 4200);
     } else if (state.batchRetranslateAbort) {
       showToast(`已停止批次重譯（已完成 ${okCount} 項，失敗 ${failCount} 項）`);
@@ -768,6 +819,7 @@ async function retranslateAllSegments() {
   } finally {
     state.batchRetranslating = false;
     state.batchRetranslateAbort = false;
+    state.lastQuotaError = null;
     if (btn) btn.innerHTML = origHtml;
   }
 }
@@ -824,7 +876,8 @@ async function executeLocalSlideGemini({
   base64Image,
   mimeType,
   imageUrl,
-  roomCode = state.session.roomCode
+  roomCode = state.session.roomCode,
+  isManualSingle = false
 }) {
   const targetRoomCode = roomCode || state.session.roomCode;
   try {
@@ -868,6 +921,10 @@ async function executeLocalSlideGemini({
     if (targetRoomCode && state.session.roomCode !== targetRoomCode) {
       return false;
     }
+    const isQuota = isGeminiQuotaError(err);
+    if (isQuota) {
+      state.lastQuotaError = err;
+    }
     syncClient.send({
       type: 'SLIDE_UPSERT',
       roomCode: targetRoomCode,
@@ -877,10 +934,22 @@ async function executeLocalSlideGemini({
         imageUrl,
         mimeType,
         title: '演講投影片（點擊可放大檢視）',
-        keyPoints: [`Gemini 圖片解析未完成：${err.message}`],
+        keyPoints: [
+          isQuota
+            ? `Gemini API 已達額度上限：${err.message}`
+            : `Gemini 圖片解析未完成：${err.message}`
+        ],
         analyzing: false
       }
     });
+    if (isQuota && !state.batchRetranslating) {
+      if (isManualSingle) {
+        showQuotaLimitAlert({ context: 'single' });
+      } else if (!state.quotaAlertShown) {
+        state.quotaAlertShown = true;
+        showQuotaLimitAlert({ context: 'recording' });
+      }
+    }
     return false;
   }
 }
@@ -944,7 +1013,8 @@ async function reanalyzeSlide(slide, { silent = false } = {}) {
       timestampMs: slide.timestampMs,
       base64Image,
       mimeType,
-      imageUrl: slide.imageUrl
+      imageUrl: slide.imageUrl,
+      isManualSingle: !silent
     });
   } catch (err) {
     slide.analyzing = false;
@@ -1806,6 +1876,7 @@ async function switchToSession(roomCode, { closeDrawer = true } = {}) {
   if (state.batchRetranslating) {
     state.batchRetranslateAbort = true;
   }
+  state.quotaAlertShown = false;
   if (audioEngine.isRecording) {
     await audioEngine.stop();
   }
@@ -2903,6 +2974,7 @@ function init() {
     if (state.batchRetranslating) {
       state.batchRetranslateAbort = true;
     }
+    state.quotaAlertShown = false;
     if (audioEngine.isRecording) await audioEngine.stop();
     const spec = getSpecialtyById(state.session.specialty || 'nephrology');
     const res = await fetch('/api/sessions', {
@@ -3055,6 +3127,7 @@ function init() {
     state.apiKey = el('geminiApiKeyInput').value.trim();
     state.model = normalizeGeminiModel(el('geminiModelSelect').value);
     state.deviceLabel = el('deviceLabelInput').value.trim() || state.deviceLabel;
+    state.quotaAlertShown = false;
 
     localStorage.setItem(STORAGE_KEYS.apiKey, state.apiKey);
     localStorage.setItem(STORAGE_KEYS.model, state.model);

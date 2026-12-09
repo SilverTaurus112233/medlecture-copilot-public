@@ -333,6 +333,7 @@ export function createAppServer() {
 
         case 'SEGMENT_UPSERT': {
           if (!client.roomCode || !msg.segment?.id) return;
+          if (msg.roomCode && normalizeRoomCode(msg.roomCode) !== client.roomCode) return;
           const session = getSession(client.roomCode);
           if (!session) return;
 
@@ -350,6 +351,7 @@ export function createAppServer() {
 
         case 'SEGMENT_DELETE': {
           if (!client.roomCode || !msg.segmentId) return;
+          if (msg.roomCode && normalizeRoomCode(msg.roomCode) !== client.roomCode) return;
           const session = getSession(client.roomCode);
           if (!session) return;
           session.segments = session.segments.filter((s) => s.id !== msg.segmentId);
@@ -389,6 +391,7 @@ export function createAppServer() {
 
         case 'SLIDE_UPSERT': {
           if (!client.roomCode || !msg.slide?.id) return;
+          if (msg.roomCode && normalizeRoomCode(msg.roomCode) !== client.roomCode) return;
           const session = getSession(client.roomCode);
           if (!session) return;
           const updatedSlide = upsertById(session.slides, msg.slide, 'timestampMs');

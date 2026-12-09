@@ -513,8 +513,10 @@ async function executeLocalAudioGemini({
   endTimeMs,
   base64Wav,
   audioUrl,
-  draftHint
+  draftHint,
+  roomCode = state.session.roomCode
 }) {
+  const targetRoomCode = roomCode || state.session.roomCode;
   try {
     const recentSegments = (state.session.segments || [])
       .filter((s) => !s.pendingAi && s.id !== segmentId)
@@ -532,8 +534,13 @@ async function executeLocalAudioGemini({
       draftHint
     });
 
+    // Guard: if user switched sessions while Gemini was running, do NOT leak into new room
+    if (targetRoomCode && state.session.roomCode !== targetRoomCode) {
+      return false;
+    }
+
     if (!result.isSpeech || (!result.english?.trim() && !result.zhTw?.trim())) {
-      syncClient.send({ type: 'SEGMENT_DELETE', segmentId });
+      syncClient.send({ type: 'SEGMENT_DELETE', roomCode: targetRoomCode, segmentId });
       return true;
     }
 
@@ -553,14 +560,19 @@ async function executeLocalAudioGemini({
 
     syncClient.send({
       type: 'SEGMENT_UPSERT',
+      roomCode: targetRoomCode,
       segment: finalSeg,
       newKeywords: result.newKeywords || []
     });
     return true;
   } catch (err) {
+    if (targetRoomCode && state.session.roomCode !== targetRoomCode) {
+      return false;
+    }
     const existing = state.session.segments.find((s) => s.id === segmentId) || {};
     syncClient.send({
       type: 'SEGMENT_UPSERT',
+      roomCode: targetRoomCode,
       segment: {
         ...existing,
         id: segmentId,
@@ -604,6 +616,7 @@ async function retranslateSegment(segment, { silent = false } = {}) {
     }
     return false;
   }
+  const sourceRoomCode = state.session.roomCode;
   try {
     if (!silent) {
       showToast(`正在重新以 Gemini 聆聽 [${formatTimestamp(segment.startTimeMs)}] 原音...`);
@@ -621,6 +634,9 @@ async function retranslateSegment(segment, { silent = false } = {}) {
       const res = await urlToBase64(segment.audioUrl);
       base64Wav = res.base64;
     }
+    if (state.session.roomCode !== sourceRoomCode) {
+      return false;
+    }
     if (!base64Wav) {
       if (!silent) showToast('找不到此段落的原音檔');
       return false;
@@ -631,7 +647,8 @@ async function retranslateSegment(segment, { silent = false } = {}) {
       endTimeMs: segment.endTimeMs,
       base64Wav,
       audioUrl: segment.audioUrl,
-      draftHint: segment.english
+      draftHint: segment.english,
+      roomCode: sourceRoomCode
     });
   } catch (err) {
     if (!silent) {
@@ -704,16 +721,21 @@ async function retranslateAllSegments() {
 
   if (!window.confirm(promptMsg)) return;
 
+  const sourceRoomCode = state.session.roomCode;
   state.batchRetranslating = true;
   state.batchRetranslateAbort = false;
   const origHtml = btn ? btn.innerHTML : '';
 
   let okCount = 0;
   let failCount = 0;
+  let switchedRoom = false;
 
   try {
     for (let i = 0; i < targets.length; i++) {
-      if (state.batchRetranslateAbort) break;
+      if (state.batchRetranslateAbort || state.session.roomCode !== sourceRoomCode) {
+        if (state.session.roomCode !== sourceRoomCode) switchedRoom = true;
+        break;
+      }
       const item = targets[i];
       if (btn) {
         btn.innerHTML = `${icon('loader', 'icon-sm icon-spin')}<span>重譯中 (${i + 1}/${targets.length}) · 停止</span>`;
@@ -722,15 +744,21 @@ async function retranslateAllSegments() {
         item.kind === 'slide'
           ? await reanalyzeSlide(item.slide, { silent: true })
           : await retranslateSegment(item.seg, { silent: true });
+      if (state.session.roomCode !== sourceRoomCode) {
+        switchedRoom = true;
+        break;
+      }
       if (ok) okCount++;
       else failCount++;
 
-      if (i < targets.length - 1 && !state.batchRetranslateAbort) {
+      if (i < targets.length - 1 && !state.batchRetranslateAbort && state.session.roomCode === sourceRoomCode) {
         await new Promise((r) => setTimeout(r, 450));
       }
     }
 
-    if (state.batchRetranslateAbort) {
+    if (switchedRoom) {
+      showToast(`已切換場次，舊場次批次重譯已自動暫停（已完成 ${okCount} 項，事後切回可接續重譯）`, 4200);
+    } else if (state.batchRetranslateAbort) {
       showToast(`已停止批次重譯（已完成 ${okCount} 項，失敗 ${failCount} 項）`);
     } else if (failCount === 0) {
       showToast(`批次重新轉譯完成，共成功 ${okCount} 項`);
@@ -795,8 +823,10 @@ async function executeLocalSlideGemini({
   timestampMs,
   base64Image,
   mimeType,
-  imageUrl
+  imageUrl,
+  roomCode = state.session.roomCode
 }) {
+  const targetRoomCode = roomCode || state.session.roomCode;
   try {
     const vision = await analyzeSlideWithGemini({
       apiKey: state.apiKey,
@@ -806,6 +836,10 @@ async function executeLocalSlideGemini({
       mimeType,
       lectureMeta: state.session
     });
+
+    if (targetRoomCode && state.session.roomCode !== targetRoomCode) {
+      return false;
+    }
 
     const updatedSlide = {
       id: slideId,
@@ -821,6 +855,7 @@ async function executeLocalSlideGemini({
 
     syncClient.send({
       type: 'SLIDE_UPSERT',
+      roomCode: targetRoomCode,
       slide: updatedSlide,
       extractedTerms: vision.extractedTerms || []
     });
@@ -830,8 +865,12 @@ async function executeLocalSlideGemini({
     }
     return true;
   } catch (err) {
+    if (targetRoomCode && state.session.roomCode !== targetRoomCode) {
+      return false;
+    }
     syncClient.send({
       type: 'SLIDE_UPSERT',
+      roomCode: targetRoomCode,
       slide: {
         id: slideId,
         timestampMs,
@@ -1764,6 +1803,9 @@ function updateSyncModalContent() {
 async function switchToSession(roomCode, { closeDrawer = true } = {}) {
   const cleanCode = String(roomCode || '').replace(/[^a-zA-Z0-9]/g, '').toUpperCase();
   if (!cleanCode) return null;
+  if (state.batchRetranslating) {
+    state.batchRetranslateAbort = true;
+  }
   if (audioEngine.isRecording) {
     await audioEngine.stop();
   }
@@ -2858,6 +2900,9 @@ function init() {
 
   // Session Management Controls
   el('btnNewSession').addEventListener('click', async () => {
+    if (state.batchRetranslating) {
+      state.batchRetranslateAbort = true;
+    }
     if (audioEngine.isRecording) await audioEngine.stop();
     const spec = getSpecialtyById(state.session.specialty || 'nephrology');
     const res = await fetch('/api/sessions', {

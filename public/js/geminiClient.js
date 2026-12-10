@@ -395,6 +395,86 @@ ${draftHint ? `\n【瀏覽器初步聽寫草稿參考（僅供輔助，可能有
   return safeParseJson(text);
 }
 
+/**
+ * Translates a finalized utterance from Gemini 3.5 Transcribe Live into Taiwan medical zh-TW
+ * using Gemma 4 26B/31B first (28,800 RPD combined) with seamless fallback to Gemini chain.
+ */
+export async function translateTranscriptWithGemma({
+  apiKey,
+  useServerProxy = false,
+  model = DEFAULT_GEMINI_MODEL,
+  transcriptText,
+  sourceLangMode = 'auto',
+  lectureMeta = {},
+  recentSegments = []
+}) {
+  const cleanText = String(transcriptText || '').trim();
+  if (!cleanText) {
+    return { isSpeech: false, english: '', zhTw: '', preservedTerms: [], newKeywords: [] };
+  }
+
+  const vocab = (lectureMeta.keywords || []).slice(0, 80).join(', ');
+  const contextLines = recentSegments
+    .slice(-3)
+    .map((s) => `EN: ${s.english}\nZH: ${s.zhTw}`)
+    .join('\n---\n');
+
+  const langDirective =
+    sourceLangMode === 'en'
+      ? '【語言設定：外賓英文演講】輸入為英文逐字稿，請校正醫學拼字並翻譯為台灣醫界慣用繁體中文（zh-TW）。'
+      : sourceLangMode === 'zh'
+      ? '【語言設定：台灣中文／中英夾雜演講】輸入為中文或中英夾雜逐字稿，請將 zhTw 校正為流暢的台灣醫界繁體中文（保留英文藥名、臨床試驗與統計縮寫原文），並在 english 欄位提供簡潔專業的英文醫療對照譯文。'
+      : '【語言設定：自動雙向切換（中／英／中英夾雜）】請自動判斷輸入語種：若以英文為主，english 放校正後英文原文、zhTw 放台灣醫界繁體中文翻譯；若以中文為主（含中英夾雜），zhTw 放校正後台灣醫界繁體中文、english 放精準英文醫療對照。';
+
+  const prompt = `請將以下即時聽寫定稿的醫學演講句子，整理並翻譯為雙語醫學筆記 JSON。
+${langDirective}
+
+場次講題：${lectureMeta.title || '醫學會演講'}
+講者：${lectureMeta.speaker || '未指定'}
+本場醫學詞庫（請優先對齊以下藥名、試驗代號與專有名詞拼字）：
+${vocab || '（無）'}
+
+${contextLines ? `前幾句上下文（僅供語意連貫參考，請勿重複翻譯）：\n${contextLines}\n` : ''}
+【本句聽寫定稿】：
+${cleanText}
+
+請嚴格輸出 JSON：
+- isSpeech: 若為純雜訊或無意義語助詞設為 false，正常演講設為 true。
+- detectedLang: "en" | "zh" | "mixed"
+- english: 校正後英文原文（若原話為中文則放英文醫療對照）。
+- zhTw: 台灣醫界慣用繁體中文翻譯（保留藥名、試驗代號、eGFR/UACR/OS/PFS/HR/95% CI 原文，嚴禁陸譯）。
+- preservedTerms: 本句保留的關鍵英文醫學專有名詞陣列。
+- newKeywords: 本句新出現值得加入詞庫的醫學專有名詞（最多 3 個）。`;
+
+  const { text } = await callGemini({
+    apiKey,
+    useServerProxy,
+    model,
+    taskType: 'text_or_vision',
+    body: {
+      systemInstruction: { parts: [{ text: TAIWAN_MEDICAL_SYSTEM_PROMPT }] },
+      contents: [{ role: 'user', parts: [{ text: prompt }] }],
+      generationConfig: {
+        responseMimeType: 'application/json',
+        responseSchema: {
+          type: 'OBJECT',
+          properties: {
+            isSpeech: { type: 'BOOLEAN' },
+            detectedLang: { type: 'STRING' },
+            english: { type: 'STRING' },
+            zhTw: { type: 'STRING' },
+            preservedTerms: { type: 'ARRAY', items: { type: 'STRING' } },
+            newKeywords: { type: 'ARRAY', items: { type: 'STRING' } }
+          },
+          required: ['isSpeech', 'english', 'zhTw', 'preservedTerms', 'newKeywords']
+        }
+      }
+    }
+  });
+
+  return safeParseJson(text);
+}
+
 export async function analyzeSlideWithGemini({
   apiKey,
   useServerProxy = false,

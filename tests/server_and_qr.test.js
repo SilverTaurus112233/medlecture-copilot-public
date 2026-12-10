@@ -362,6 +362,32 @@ test('buildModelChain offloads text/vision to Gemma 4 and reserves Gemini chain 
   assert.equal(summaryChain[summaryChain.length - 1], 'gemma-4-26b-a4b-it');
 });
 
+test('buildLiveSetupMessage constructs VERBATIM gemini-3.5-transcribe-live setup with deduplicated vocabulary', async () => {
+  const { buildLiveSetupMessage, LIVE_TRANSCRIBE_MODEL } = await import('../public/js/liveTranscribeClient.js');
+
+  const autoMsg = buildLiveSetupMessage({
+    sourceLang: 'auto',
+    keywords: ['eGFR', 'UACR', 'eGFR', '  Finerenone  ', '', 'SGLT2i']
+  });
+  assert.equal(autoMsg.setup.model, LIVE_TRANSCRIBE_MODEL);
+  assert.equal(autoMsg.setup.inputAudioTranscription.mode, 'VERBATIM');
+  assert.deepEqual(autoMsg.setup.inputAudioTranscription.languageCodes, []);
+  assert.deepEqual(autoMsg.setup.inputAudioTranscription.customVocabulary, [
+    'eGFR',
+    'UACR',
+    'Finerenone',
+    'SGLT2i'
+  ]);
+
+  const enMsg = buildLiveSetupMessage({ sourceLang: 'en', keywords: [] });
+  assert.deepEqual(enMsg.setup.inputAudioTranscription.languageCodes, ['en-US']);
+  assert.equal(enMsg.setup.inputAudioTranscription.customVocabulary, undefined);
+
+  const zhMsg = buildLiveSetupMessage({ sourceLang: 'zh', keywords: [] });
+  assert.deepEqual(zhMsg.setup.inputAudioTranscription.languageCodes, ['zh-TW']);
+});
+
+
 
 
 

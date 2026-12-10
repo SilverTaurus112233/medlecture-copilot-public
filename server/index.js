@@ -25,6 +25,7 @@ import {
 } from './sessionStore.js';
 import { getCloudSyncInfo, queueSessionMp4Upload } from './cloudSync.js';
 import { WsHub } from './wsHub.js';
+import { handleLiveProxyUpgrade } from './liveProxy.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT_DIR = path.resolve(__dirname, '..');
@@ -805,6 +806,8 @@ export function createAppServer() {
     const parsedUrl = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
     if (parsedUrl.pathname === '/ws') {
       wsHub.handleUpgrade(req, socket);
+    } else if (parsedUrl.pathname === '/ws/live') {
+      handleLiveProxyUpgrade(req, socket, getServerGeminiKey());
     } else {
       socket.destroy();
     }

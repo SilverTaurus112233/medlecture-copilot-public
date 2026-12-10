@@ -532,6 +532,17 @@
       </div>
 
       <div class="field-group">
+        <label class="field-label" for="transcriptionModeSelect">語音轉譯模式（可一鍵切換）</label>
+        <select id="transcriptionModeSelect" class="select-input">
+          <option value="standard">標準分段模式（預設：Gemini 6 模型自動接力 1,080 次/天）</option>
+          <option value="live">無限串流模式（Live API 無限即時聽寫 + Gemma 4 繁中翻譯 28,800 次/天）</option>
+        </select>
+        <div style="font-size:0.78rem;color:var(--text-muted);margin-top:4px;">
+          「無限串流模式」支援 iPad / iPhone 即時跑字聽寫且不消耗 Gemini 每日音訊額度；若網路異常會自動切換回標準分段模式，錄音永不中斷。
+        </div>
+      </div>
+
+      <div class="field-group">
         <label class="field-label" for="deviceLabelInput">本機裝置識別名稱（雙機同步時顯示）</label>
         <input
           id="deviceLabelInput"

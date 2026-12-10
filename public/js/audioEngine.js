@@ -122,14 +122,16 @@ export function encodePcm16ToWav(int16Chunks, sampleRate = 16000) {
 }
 
 export class LectureAudioEngine {
-  constructor({ onLevel, onInterim, onUtteranceChunk, onStop, onError }) {
+  constructor({ onLevel, onInterim, onPcmChunk, onUtteranceChunk, onStop, onError }) {
     this.onLevel = onLevel;
     this.onInterim = onInterim;
+    this.onPcmChunk = onPcmChunk;
     this.onUtteranceChunk = onUtteranceChunk;
     this.onStop = onStop;
     this.onError = onError;
 
     this.isRecording = false;
+    this.liveMode = false;
     this.baseElapsedMs = 0;
     this.startedPerfMs = 0;
 
@@ -189,10 +191,15 @@ export class LectureAudioEngine {
     }
   }
 
-  async start({ sourceType = 'mic', initialElapsedMs = 0, speechLang = 'auto' } = {}) {
+  setLiveMode(enabled) {
+    this.liveMode = Boolean(enabled);
+  }
+
+  async start({ sourceType = 'mic', initialElapsedMs = 0, speechLang = 'auto', liveMode = false } = {}) {
     if (this.isRecording) return;
     this.speechLang = speechLang;
     this.sourceType = sourceType;
+    this.liveMode = Boolean(liveMode);
 
     const ua = navigator.userAgent || '';
     const isAppleMobile =
@@ -320,6 +327,7 @@ export class LectureAudioEngine {
         const frameDurationMs = (input.length / inSampleRate) * 1000;
         const pcm16 = downsampleBuffer(input, inSampleRate, 16000);
         this.pcmChunks.push(pcm16);
+        this.onPcmChunk?.(pcm16, nowElapsed);
 
         const isVoice = rms > voiceThreshold;
         if (isVoice) {
@@ -329,8 +337,21 @@ export class LectureAudioEngine {
           this.silenceMs += frameDurationMs;
         }
 
-        const hasDraftSpeech = (this.draftBuffer || '').trim().length >= 16;
         const chunkDuration = nowElapsed - this.chunkStartMs;
+
+        // In Live API mode, gemini-3.5-transcribe-live drives utterance boundaries.
+        // Only trim long pure silence so PCM buffer stays bounded while idle.
+        if (this.liveMode) {
+          if (chunkDuration >= 12000 && this.speechMsInChunk < 220) {
+            this.pcmChunks = [];
+            this.chunkStartMs = nowElapsed;
+            this.speechMsInChunk = 0;
+            this.silenceMs = 0;
+          }
+          return;
+        }
+
+        const hasDraftSpeech = (this.draftBuffer || '').trim().length >= 16;
         const pauseCut =
           chunkDuration >= 4200 && (this.speechMsInChunk >= 500 || hasDraftSpeech) && this.silenceMs >= 650;
         const maxDurationCut =
@@ -362,8 +383,13 @@ export class LectureAudioEngine {
       // CRITICAL iPadOS/iOS Safari fix:
       // Apple WebKit cannot share the hardware microphone between webkitSpeechRecognition
       // and getUserMedia/AudioContext simultaneously — starting SpeechRecognition mutes AudioContext to 0.0!
-      // Only run concurrent Web Speech interim preview on desktop browsers.
-      if (sourceType === 'mic' && !isAppleMobile) {
+      // Only run concurrent Web Speech interim preview on desktop browsers in standard mode.
+      if (this.liveMode) {
+        this.onInterim?.(
+          'Live 無限串流模式連線中（即時聽寫 + Gemma 4 台灣繁中翻譯）...',
+          this.getCurrentElapsedMs()
+        );
+      } else if (sourceType === 'mic' && !isAppleMobile) {
         this.startWebSpeech();
       } else if (isAppleMobile) {
         this.onInterim?.(
@@ -491,12 +517,38 @@ export class LectureAudioEngine {
     return true;
   }
 
+  /**
+   * Encodes the currently buffered PCM into a WAV chunk (saving to IndexedDB) and resets the buffer
+   * without invoking onUtteranceChunk — used by Live API mode to attach real audio to finalized utterances.
+   */
+  extractCurrentChunkWav(explicitEndMs = null) {
+    const endMs = explicitEndMs ?? this.getCurrentElapsedMs();
+    const startMs = this.chunkStartMs;
+    const chunksCopy = this.pcmChunks;
+
+    this.pcmChunks = [];
+    this.chunkStartMs = endMs;
+    this.speechMsInChunk = 0;
+    this.silenceMs = 0;
+
+    const segmentId = `seg_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    if (!chunksCopy.length) {
+      return { segmentId, startTimeMs: startMs, endTimeMs: endMs, base64Wav: null, blob: null };
+    }
+    const { base64, blob } = encodePcm16ToWav(chunksCopy, 16000);
+    saveLocalAudioBlob(segmentId, blob);
+    return { segmentId, startTimeMs: startMs, endTimeMs: endMs, base64Wav: base64, blob };
+  }
+
   async stop() {
     if (!this.isRecording) return;
     const finalElapsed = this.getCurrentElapsedMs();
-    this.flushCurrentChunk(finalElapsed);
+    if (!this.liveMode) {
+      this.flushCurrentChunk(finalElapsed);
+    }
 
     this.isRecording = false;
+    this.liveMode = false;
     this.baseElapsedMs = finalElapsed;
     document.removeEventListener('visibilitychange', this.boundVisibility);
 

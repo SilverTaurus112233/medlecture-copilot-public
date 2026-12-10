@@ -14,9 +14,11 @@ import {
   verifyGeminiKey,
   extractAbstractKeywords,
   transcribeAndTranslateChunk,
+  translateTranscriptWithGemma,
   analyzeSlideWithGemini,
   generateLectureSummary
 } from './geminiClient.js';
+import { GeminiLiveTranscribeClient } from './liveTranscribeClient.js';
 import { LectureAudioEngine, getLocalAudioBlob } from './audioEngine.js';
 import { RoomSyncClient, compressImageToDataUrl, urlToBase64 } from './syncClient.js';
 import { renderQrSvg } from './qrcode.js';
@@ -34,6 +36,7 @@ import { icon, hydrateIcons } from './icons.js';
 const STORAGE_KEYS = {
   apiKey: 'medlecture_gemini_api_key',
   model: 'medlecture_gemini_model',
+  transcriptionMode: 'medlecture_transcription_mode',
   sourceLang: 'medlecture_source_lang',
   roomCode: 'medlecture_last_room',
   deviceLabel: 'medlecture_device_label',
@@ -44,6 +47,8 @@ const state = {
   apiKey: localStorage.getItem(STORAGE_KEYS.apiKey) || '',
   hasServerGeminiKey: false,
   model: normalizeGeminiModel(localStorage.getItem(STORAGE_KEYS.model) || DEFAULT_GEMINI_MODEL),
+  transcriptionMode:
+    localStorage.getItem(STORAGE_KEYS.transcriptionMode) === 'live' ? 'live' : 'standard',
   sourceLang: localStorage.getItem(STORAGE_KEYS.sourceLang) || 'auto',
   deviceLabel: '',
   viewMode: 'desktop',
@@ -230,6 +235,11 @@ const audioEngine = new LectureAudioEngine({
       });
     }
   },
+  onPcmChunk(pcm16) {
+    if (liveTranscribeClient.active) {
+      liveTranscribeClient.sendPcm16(pcm16);
+    }
+  },
   onInterim(text, elapsedMs) {
     renderInterimBar(text);
     syncClient.send({
@@ -248,6 +258,7 @@ const audioEngine = new LectureAudioEngine({
     });
   },
   onStop(finalElapsedMs) {
+    liveTranscribeClient.stop();
     if (state.handoffStopInProgress) {
       state.handoffStopInProgress = false;
       state.session.elapsedMs = Math.max(state.session.elapsedMs || 0, finalElapsedMs);
@@ -270,8 +281,44 @@ const audioEngine = new LectureAudioEngine({
     });
   },
   onError(err) {
+    liveTranscribeClient.stop();
     showToast(`收音錯誤：${err.message || err}`);
     updateRecordingControlsUi();
+  }
+});
+
+// Initialize Live API Streaming Transcription Client (gemini-3.5-transcribe-live)
+const liveTranscribeClient = new GeminiLiveTranscribeClient({
+  onInterim(text) {
+    renderInterimBar(text);
+    syncClient.send({
+      type: 'LIVE_INTERIM',
+      text,
+      elapsedMs: getEffectiveElapsedMs()
+    });
+  },
+  async onFinalTranscript(transcriptText) {
+    await handleLiveFinalTranscript(transcriptText);
+  },
+  onStatus(status) {
+    if (!audioEngine.isRecording) return;
+    if (status === 'connecting') {
+      renderInterimBar('Live 無限串流模式連線中...');
+    } else if (status === 'connected') {
+      renderInterimBar('Live 無限即時聽寫已就緒（講者開口即逐字顯現，停頓自動交由 Gemma 4 繁中翻譯）');
+    } else if (status === 'reconnecting') {
+      renderInterimBar('Live 串流重新連線中（原音持續緩衝保存中）...');
+    }
+  },
+  onError(err) {
+    console.warn('[LiveTranscribe] Falling back to standard mode:', err);
+    if (audioEngine.isRecording) {
+      audioEngine.setLiveMode(false);
+      showToast(
+        `Live 串流連線中斷（${err?.message || '網路異常'}），已自動切換回「標準分段模式」繼續錄音`,
+        5200
+      );
+    }
   }
 });
 
@@ -524,6 +571,130 @@ async function handleRecordedUtterance({
     }
   } catch (err) {
     showToast(`音訊段落處理失敗：${err.message}`);
+  }
+}
+
+async function handleLiveFinalTranscript(transcriptText) {
+  const cleanText = String(transcriptText || '').trim();
+  if (!cleanText) return;
+
+  const targetRoomCode = state.session.roomCode;
+  const extracted = audioEngine.extractCurrentChunkWav();
+  const { segmentId, startTimeMs, endTimeMs, base64Wav } = extracted;
+  let audioUrl = null;
+
+  try {
+    if (base64Wav) {
+      const uploadRes = await fetch(`/api/sessions/${targetRoomCode}/audio`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          segmentId,
+          startTimeMs,
+          endTimeMs,
+          base64Audio: base64Wav,
+          englishDraft: cleanText,
+          zhTw: 'Gemma 4 正在翻譯為台灣醫界繁體中文...',
+          needsAi: false,
+          delegateToPeerAi: false,
+          deviceLabel: state.deviceLabel
+        })
+      });
+      const uploadData = await uploadRes.json().catch(() => ({}));
+      audioUrl = uploadData.audioUrl || null;
+    } else {
+      syncClient.send({
+        type: 'SEGMENT_UPSERT',
+        roomCode: targetRoomCode,
+        segment: {
+          id: segmentId,
+          startTimeMs,
+          endTimeMs,
+          english: cleanText,
+          zhTw: 'Gemma 4 正在翻譯為台灣醫界繁體中文...',
+          preservedTerms: [],
+          hasAudio: false,
+          pendingAi: true,
+          deviceLabel: state.deviceLabel
+        }
+      });
+    }
+
+    if (targetRoomCode && state.session.roomCode !== targetRoomCode) {
+      return;
+    }
+
+    const recentSegments = (state.session.segments || [])
+      .filter((s) => !s.pendingAi && s.id !== segmentId)
+      .slice(-3);
+
+    const result = await translateTranscriptWithGemma({
+      apiKey: state.apiKey,
+      useServerProxy: state.hasServerGeminiKey && !state.apiKey,
+      model: state.model,
+      transcriptText: cleanText,
+      sourceLangMode: state.sourceLang || 'auto',
+      lectureMeta: state.session,
+      recentSegments
+    });
+
+    if (targetRoomCode && state.session.roomCode !== targetRoomCode) {
+      return;
+    }
+
+    if (!result.isSpeech && !result.english?.trim() && !result.zhTw?.trim()) {
+      syncClient.send({ type: 'SEGMENT_DELETE', roomCode: targetRoomCode, segmentId });
+      return;
+    }
+
+    const existing = state.session.segments.find((s) => s.id === segmentId) || {};
+    syncClient.send({
+      type: 'SEGMENT_UPSERT',
+      roomCode: targetRoomCode,
+      segment: {
+        ...existing,
+        id: segmentId,
+        startTimeMs,
+        endTimeMs,
+        english: result.english || cleanText,
+        zhTw: result.zhTw || cleanText,
+        preservedTerms: result.preservedTerms || [],
+        hasAudio: Boolean(base64Wav || existing.hasAudio),
+        audioUrl: audioUrl || existing.audioUrl,
+        pendingAi: false
+      },
+      newKeywords: result.newKeywords || []
+    });
+  } catch (err) {
+    if (targetRoomCode && state.session.roomCode !== targetRoomCode) {
+      return;
+    }
+    const isQuota = isGeminiQuotaError(err);
+    if (isQuota) {
+      state.lastQuotaError = err;
+    }
+    const existing = state.session.segments.find((s) => s.id === segmentId) || {};
+    syncClient.send({
+      type: 'SEGMENT_UPSERT',
+      roomCode: targetRoomCode,
+      segment: {
+        ...existing,
+        id: segmentId,
+        startTimeMs,
+        endTimeMs,
+        english: cleanText,
+        zhTw: isQuota
+          ? `翻譯 API 已達額度上限（${err.message}）— 聽寫原文與原音皆已保存，可事後點擊重譯`
+          : `繁中翻譯失敗（${err.message}）— 聽寫原文與原音已保存，可點擊「重試轉譯」`,
+        hasAudio: Boolean(base64Wav || existing.hasAudio),
+        audioUrl: audioUrl || existing.audioUrl,
+        pendingAi: false
+      }
+    });
+    if (isQuota && !state.batchRetranslating && !state.quotaAlertShown) {
+      state.quotaAlertShown = true;
+      showQuotaLimitAlert({ context: 'recording', err });
+    }
   }
 }
 
@@ -2261,6 +2432,9 @@ function openSyncModal() {
 function openSettingsModal() {
   el('geminiApiKeyInput').value = state.apiKey;
   el('geminiModelSelect').value = normalizeGeminiModel(state.model);
+  if (el('transcriptionModeSelect')) {
+    el('transcriptionModeSelect').value = state.transcriptionMode === 'live' ? 'live' : 'standard';
+  }
   el('deviceLabelInput').value = state.deviceLabel;
   el('apiVerifyFeedback').innerHTML =
     state.hasServerGeminiKey && !state.apiKey
@@ -2389,6 +2563,10 @@ function init() {
       state.sourceLang = e.target.value || 'auto';
       localStorage.setItem(STORAGE_KEYS.sourceLang, state.sourceLang);
       audioEngine.setSpeechLang(state.sourceLang);
+      liveTranscribeClient.updateConfig({
+        sourceLang: state.sourceLang,
+        keywords: state.session.keywords
+      });
       const labelMap = {
         auto: '已切換為「中英自動雙向」模式',
         en: '已切換為「英文演講 → 繁中翻譯」模式',
@@ -2419,11 +2597,21 @@ function init() {
 
     try {
       const startMs = getEffectiveElapsedMs();
+      const useLive = state.transcriptionMode === 'live' && hasDirectGemini();
       await audioEngine.start({
         sourceType: 'mic',
         initialElapsedMs: startMs,
-        speechLang: state.sourceLang || 'auto'
+        speechLang: state.sourceLang || 'auto',
+        liveMode: useLive
       });
+      if (useLive) {
+        liveTranscribeClient.start({
+          apiKey: state.apiKey,
+          useServerProxy: state.hasServerGeminiKey && !state.apiKey,
+          sourceLang: state.sourceLang || 'auto',
+          keywords: state.session.keywords || []
+        });
+      }
       if (isHandoff) {
         syncClient.send({
           type: 'REQUEST_STOP_RECORDING',
@@ -2441,6 +2629,8 @@ function init() {
         showToast(`已由「${state.deviceLabel}」無縫接手收音，已自動暫停原裝置錄音`, 4200);
       } else if (!hasDirectGemini() && !peerHasApiKey()) {
         showToast('已開始本地原音錄製（填入 Gemini API Key 即可啟用即時台灣醫學繁中翻譯）', 4500);
+      } else if (useLive) {
+        showToast('已啟動「Live 無限串流模式」：即時跑字聽寫 + Gemma 4 台灣繁中翻譯', 4200);
       } else {
         showToast('已啟動現場收音與防休眠保護，講者停頓時自動輸出雙語時間軸');
       }
@@ -2468,10 +2658,20 @@ function init() {
 
     try {
       const startMs = getEffectiveElapsedMs();
+      const useLive = state.transcriptionMode === 'live' && hasDirectGemini();
       await audioEngine.start({
         sourceType: 'tab',
-        initialElapsedMs: startMs
+        initialElapsedMs: startMs,
+        liveMode: useLive
       });
+      if (useLive) {
+        liveTranscribeClient.start({
+          apiKey: state.apiKey,
+          useServerProxy: state.hasServerGeminiKey && !state.apiKey,
+          sourceLang: state.sourceLang || 'auto',
+          keywords: state.session.keywords || []
+        });
+      }
       if (isHandoff) {
         syncClient.send({
           type: 'REQUEST_STOP_RECORDING',
@@ -2485,13 +2685,24 @@ function init() {
         type: 'SESSION_META_UPDATE',
         patch: { isRecording: true, activeMicDevice: nextLabel, elapsedMs: startMs }
       });
-      showToast(isHandoff ? '已無縫切換為分頁純淨音訊流，並自動暫停原裝置錄音' : '已連線分頁純淨音訊流');
+      showToast(
+        isHandoff
+          ? '已無縫切換為分頁純淨音訊流，並自動暫停原裝置錄音'
+          : useLive
+          ? '已連線分頁純淨音訊流（Live 無限串流模式）'
+          : '已連線分頁純淨音訊流'
+      );
     } catch {
       // Handled by audioEngine.onError
     }
   });
 
   el('btnFlushChunk').addEventListener('click', () => {
+    if (liveTranscribeClient.active) {
+      liveTranscribeClient.signalTurnEnd();
+      showToast('已手動結束本句，正送交 Gemma 4 繁中翻譯');
+      return;
+    }
     if (audioEngine.flushCurrentChunk(null, { force: true })) {
       showToast('已手動切段送交 Gemini 翻譯');
     } else {
@@ -3154,11 +3365,14 @@ function init() {
   el('btnSaveSettings').addEventListener('click', () => {
     state.apiKey = el('geminiApiKeyInput').value.trim();
     state.model = normalizeGeminiModel(el('geminiModelSelect').value);
+    const modeVal = el('transcriptionModeSelect')?.value === 'live' ? 'live' : 'standard';
+    state.transcriptionMode = modeVal;
     state.deviceLabel = el('deviceLabelInput').value.trim() || state.deviceLabel;
     state.quotaAlertShown = false;
 
     localStorage.setItem(STORAGE_KEYS.apiKey, state.apiKey);
     localStorage.setItem(STORAGE_KEYS.model, state.model);
+    localStorage.setItem(STORAGE_KEYS.transcriptionMode, state.transcriptionMode);
     localStorage.setItem(STORAGE_KEYS.deviceLabel, state.deviceLabel);
 
     updateApiKeyBadge();
@@ -3168,7 +3382,8 @@ function init() {
     });
 
     el('settingsModalBackdrop').classList.add('hidden');
-    showToast(`設定已儲存（目前模型：${state.model}）`);
+    const modeLabel = state.transcriptionMode === 'live' ? 'Live 無限串流模式' : '標準分段模式';
+    showToast(`設定已儲存（${modeLabel}｜模型：${state.model}）`);
   });
 
   // Lightbox Close

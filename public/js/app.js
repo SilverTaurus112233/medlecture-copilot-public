@@ -2667,6 +2667,15 @@ function init() {
       });
       if (!ok) return;
       isHandoff = true;
+    } else if ((state.session.segments || []).length > 0) {
+      const segCount = state.session.segments.length;
+      const ok = await showConfirmDialog({
+        title: '是否確認繼續錄音？',
+        message: `目前場次「${state.session.title || '未命名場次'}」已有 ${segCount} 段錄音紀錄（已錄至 ${formatTimestamp(getEffectiveElapsedMs())}）。\n\n確定要接續在此場次後方繼續錄音嗎？\n（若要錄製新演講，請先點擊「新場次」）`,
+        confirmText: '確認繼續錄音',
+        danger: false
+      });
+      if (!ok) return;
     }
 
     try {
@@ -2728,6 +2737,15 @@ function init() {
       });
       if (!ok) return;
       isHandoff = true;
+    } else if ((state.session.segments || []).length > 0) {
+      const segCount = state.session.segments.length;
+      const ok = await showConfirmDialog({
+        title: '是否確認繼續錄音？',
+        message: `目前場次「${state.session.title || '未命名場次'}」已有 ${segCount} 段錄音紀錄（已錄至 ${formatTimestamp(getEffectiveElapsedMs())}）。\n\n確定要接續在此場次後方繼續擷取分頁音訊嗎？\n（若要錄製新演講，請先點擊「新場次」）`,
+        confirmText: '確認繼續錄音',
+        danger: false
+      });
+      if (!ok) return;
     }
 
     try {

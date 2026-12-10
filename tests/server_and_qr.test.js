@@ -324,4 +324,24 @@ test('shouldBlockMp4Overwrite and parseFfmpegDurationMs protect cloud MP4 backup
   assert.equal(parseFfmpegDurationMs('no duration here'), null);
 });
 
+test('describeGeminiQuotaError classifies RPD, RPM, TPM, and retry delay accurately', async () => {
+  const { isGeminiQuotaError, describeGeminiQuotaError } = await import('../public/js/geminiClient.js');
+
+  const rpdErr = new Error('gemini-3.5-flash-lite: Quota exceeded for metric GenerateRequestsPerDayPerProjectPerModel-FreeTier');
+  rpdErr.status = 429;
+  assert.equal(isGeminiQuotaError(rpdErr), true);
+  assert.equal(describeGeminiQuotaError(rpdErr).limitType, 'RPD');
+
+  const rpmErr = new Error('gemini-3.5-flash-lite: Rate limit exceeded (requests per minute). Please retry in 34.2s.');
+  rpmErr.status = 429;
+  const rpmInfo = describeGeminiQuotaError(rpmErr);
+  assert.equal(rpmInfo.limitType, 'RPM');
+  assert.equal(rpmInfo.retrySeconds, 35);
+
+  const tpmErr = new Error('RESOURCE_EXHAUSTED: GenerateContentInputTokensPerModelPerMinute exceeded');
+  assert.equal(isGeminiQuotaError(tpmErr), true);
+  assert.equal(describeGeminiQuotaError(tpmErr).limitType, 'TPM');
+});
+
+
 

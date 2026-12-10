@@ -584,7 +584,16 @@
         </button>
       </div>
       <p id="confirmModalMessage" style="margin:0;font-size:0.88rem;line-height:1.65;color:var(--text-secondary);white-space:pre-line;"></p>
-      <div style="display:flex;justify-content:flex-end;gap:8px;">
+      <div style="display:flex;flex-wrap:wrap;justify-content:flex-end;gap:8px;">
+        <a
+          id="btnConfirmExternalLink"
+          class="btn btn-subtle"
+          href="https://aistudio.google.com/apikey"
+          target="_blank"
+          rel="noopener noreferrer"
+          style="text-decoration:none;margin-right:auto;"
+          hidden
+        ></a>
         <button id="btnConfirmCancel" type="button" class="btn">取消</button>
         <button id="btnConfirmOk" type="button" class="btn btn-danger">確認</button>
       </div>

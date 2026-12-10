@@ -28,6 +28,49 @@ export function isGeminiQuotaError(err) {
   return /\b429\b|RESOURCE_EXHAUSTED|quota|rate[\s-]?limit|too many requests|exceeded your current quota/i.test(text);
 }
 
+export function describeGeminiQuotaError(err) {
+  const rawMsg = String(err?.message || err || '');
+  const detailsJson = Array.isArray(err?.rawDetails) ? JSON.stringify(err.rawDetails) : '';
+  const combined = `${rawMsg} ${detailsJson}`;
+
+  // Extract retry delay if provided by Google (e.g. "Please retry in 34.5s" or "retryDelay":"35s")
+  let retrySeconds = null;
+  const retryMatch =
+    /retry\s+in\s+(\d+(?:\.\d+)?)\s*s/i.exec(combined) ||
+    /"retryDelay"\s*:\s*"(\d+(?:\.\d+)?)s"/i.exec(combined);
+  if (retryMatch) {
+    const sec = Math.ceil(Number(retryMatch[1]));
+    if (Number.isFinite(sec) && sec > 0) retrySeconds = sec;
+  }
+
+  let limitType = 'UNKNOWN';
+  let limitLabel = 'API 額度／速率上限（HTTP 429）';
+  let retryHint = retrySeconds
+    ? `建議約 ${retrySeconds} 秒後重試，或前往設定更換 API Key／切換其他模型。`
+    : '建議稍候片刻再試，或前往設定更換 API Key／切換其他模型。';
+
+  if (/PerDay|requests?\s*per\s*day|daily|RPD/i.test(combined)) {
+    limitType = 'RPD';
+    limitLabel = '每日請求次數上限（RPD）';
+    retryHint = '此模型今日免費額度已用盡，建議更換 API Key、切換其他模型，或待隔日額度重置後再試。';
+  } else if (/InputTokens|TokensPerMinute|tokens?\s*per\s*minute|TPM/i.test(combined)) {
+    limitType = 'TPM';
+    limitLabel = '每分鐘 Token 流量上限（TPM）';
+    retryHint = retrySeconds
+      ? `單分鐘音訊／文字流量達上限，建議約 ${retrySeconds} 秒後重試。`
+      : '單分鐘音訊／文字流量達上限，稍候約 1 分鐘即可恢復。';
+  } else if (/PerMinute|requests?\s*per\s*minute|RPM|rate[\s-]?limit/i.test(combined)) {
+    limitType = 'RPM';
+    limitLabel = '每分鐘請求次數上限（RPM）';
+    retryHint = retrySeconds
+      ? `單分鐘請求頻率達上限，建議約 ${retrySeconds} 秒後重試。`
+      : '單分鐘請求頻率達上限，稍候約 1 分鐘即可恢復。';
+  }
+
+  const rawSummary = rawMsg.replace(/\s+/g, ' ').trim().slice(0, 180);
+  return { limitType, limitLabel, retrySeconds, retryHint, rawSummary };
+}
+
 /**
  * Automatically migrates deprecated Dec 2026 model IDs (gemini-2.5-flash / gemini-2.5-pro / gemini-2.5-flash-lite)
  * to their official Google AI Studio replacements.
@@ -118,6 +161,7 @@ async function callGemini({
           const msg = errPayload?.error?.message || errPayload?.error || `HTTP ${res.status}`;
           const errObj = new Error(`${candidateModel}: ${msg}`);
           errObj.status = res.status;
+          errObj.rawDetails = errPayload?.error?.details || null;
           errObj.isQuotaError =
             res.status === 429 ||
             errPayload?.error?.status === 'RESOURCE_EXHAUSTED' ||

@@ -10,6 +10,7 @@ import {
   DEFAULT_GEMINI_MODEL,
   normalizeGeminiModel,
   isGeminiQuotaError,
+  describeGeminiQuotaError,
   verifyGeminiKey,
   extractAbstractKeywords,
   transcribeAndTranslateChunk,
@@ -94,7 +95,13 @@ function showToast(message, durationMs = 3400) {
   }, durationMs);
 }
 
-function showConfirmDialog({ title = '確認操作', message = '', confirmText = '確認', danger = true } = {}) {
+function showConfirmDialog({
+  title = '確認操作',
+  message = '',
+  confirmText = '確認',
+  danger = true,
+  externalLink = null
+} = {}) {
   const backdrop = el('confirmModalBackdrop');
   if (!backdrop) return Promise.resolve(window.confirm(message));
 
@@ -103,8 +110,18 @@ function showConfirmDialog({ title = '確認操作', message = '', confirmText =
   const okBtn = el('btnConfirmOk');
   const cancelBtn = el('btnConfirmCancel');
   const closeBtn = el('btnCloseConfirmModal');
+  const extLinkEl = el('btnConfirmExternalLink');
   okBtn.textContent = confirmText;
   okBtn.className = danger ? 'btn btn-danger' : 'btn btn-primary';
+  if (extLinkEl) {
+    if (externalLink?.href && externalLink?.text) {
+      extLinkEl.href = externalLink.href;
+      extLinkEl.innerHTML = `${icon('key', 'icon-sm')}<span>${escapeHtml(externalLink.text)}</span>`;
+      extLinkEl.hidden = false;
+    } else {
+      extLinkEl.hidden = true;
+    }
+  }
   backdrop.classList.remove('hidden');
 
   return new Promise((resolve) => {
@@ -510,21 +527,32 @@ async function handleRecordedUtterance({
   }
 }
 
-async function showQuotaLimitAlert({ context = 'recording', okCount = 0, remainingCount = 0 } = {}) {
-  let message = '';
+async function showQuotaLimitAlert({ context = 'recording', okCount = 0, remainingCount = 0, err = null } = {}) {
+  const info = describeGeminiQuotaError(err);
+  const headerLine = `觸發上限：${info.limitLabel}（目前模型：${state.model}）`;
+  let bodyLine = '';
   if (context === 'batch') {
-    message = `目前模型（${state.model}）已達 Google Gemini API 額度或速率上限，已自動停止「全部重譯」。\n\n已完成：${okCount} 項 ｜ 尚餘：${remainingCount} 項（原音皆已安全保存）。\n\n您可前往「設定」更換其他 API Key 或切換模型，或待額度重置後再按「全部重譯」接續。`;
+    bodyLine = `已自動停止「全部重譯」（已完成 ${okCount} 項 ｜ 尚餘 ${remainingCount} 項，原音皆已安全保存）。`;
   } else if (context === 'single') {
-    message = `目前模型（${state.model}）已達 Google Gemini API 額度或速率上限，無法完成此項轉譯（原音已安全保存）。\n\n您可前往「設定」更換其他 API Key 或切換模型，或稍後再重試。`;
+    bodyLine = '無法完成此項轉譯（原音已安全保存）。';
   } else {
-    message = `目前模型（${state.model}）已達 Google Gemini API 額度或速率上限。\n\n別擔心，您的麥克風仍會持續正常錄音並保存所有原音！您可稍後到「設定」更換 API Key／模型，或會後點擊「全部重譯」一次補齊。`;
+    bodyLine = '別擔心，您的麥克風仍會持續正常錄音並保存所有原音！會後可點擊「全部重譯」一次補齊。';
+  }
+
+  const lines = [headerLine, '', bodyLine, info.retryHint];
+  if (info.rawSummary) {
+    lines.push('', `Google 回傳訊息：${info.rawSummary}`);
   }
 
   const goSettings = await showConfirmDialog({
-    title: 'Gemini API 已達額度上限',
-    message,
+    title: `Gemini ${info.limitLabel}`,
+    message: lines.join('\n'),
     confirmText: '前往設定',
-    danger: false
+    danger: false,
+    externalLink: {
+      text: '前往 AI Studio 金鑰頁',
+      href: 'https://aistudio.google.com/apikey'
+    }
   });
   if (goSettings) {
     openSettingsModal();
@@ -615,10 +643,10 @@ async function executeLocalAudioGemini({
     });
     if (isQuota && !state.batchRetranslating) {
       if (isManualSingle) {
-        showQuotaLimitAlert({ context: 'single' });
+        showQuotaLimitAlert({ context: 'single', err });
       } else if (!state.quotaAlertShown) {
         state.quotaAlertShown = true;
-        showQuotaLimitAlert({ context: 'recording' });
+        showQuotaLimitAlert({ context: 'recording', err });
       }
     }
     return false;
@@ -806,7 +834,7 @@ async function retranslateAllSegments() {
 
     if (quotaHit) {
       const remainingCount = Math.max(0, targets.length - okCount);
-      showQuotaLimitAlert({ context: 'batch', okCount, remainingCount });
+      showQuotaLimitAlert({ context: 'batch', okCount, remainingCount, err: quotaHit });
     } else if (switchedRoom) {
       showToast(`已切換場次，舊場次批次重譯已自動暫停（已完成 ${okCount} 項，事後切回可接續重譯）`, 4200);
     } else if (state.batchRetranslateAbort) {
@@ -944,10 +972,10 @@ async function executeLocalSlideGemini({
     });
     if (isQuota && !state.batchRetranslating) {
       if (isManualSingle) {
-        showQuotaLimitAlert({ context: 'single' });
+        showQuotaLimitAlert({ context: 'single', err });
       } else if (!state.quotaAlertShown) {
         state.quotaAlertShown = true;
-        showQuotaLimitAlert({ context: 'recording' });
+        showQuotaLimitAlert({ context: 'recording', err });
       }
     }
     return false;

@@ -950,8 +950,19 @@ i[data-icon] {
 }
 
 .segment-source-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
   font-size: 0.73rem;
   color: var(--text-muted);
+  line-height: 1.35;
+}
+
+.segment-model-meta {
+  font-family: var(--font-mono);
+  font-size: 0.69rem;
+  color: var(--text-muted);
+  opacity: 0.88;
 }
 
 .segment-notes-list {

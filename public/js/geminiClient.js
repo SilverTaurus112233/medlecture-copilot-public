@@ -365,7 +365,7 @@ ${langInstruction}
 ${contextLines ? `\n【前幾句上下文（供語意連貫參考，請勿重複輸出前文）】\n${contextLines}` : ''}
 ${draftHint ? `\n【瀏覽器初步聽寫草稿參考（僅供輔助，可能有同音誤植，請以原音與醫學詞庫為準）】：${draftHint}` : ''}`;
 
-  const { text } = await callGemini({
+  const { text, usedModel } = await callGemini({
     apiKey,
     useServerProxy,
     model,
@@ -398,7 +398,7 @@ ${draftHint ? `\n【瀏覽器初步聽寫草稿參考（僅供輔助，可能有
     }
   });
 
-  return safeParseJson(text);
+  return { ...safeParseJson(text), usedModel };
 }
 
 /**
@@ -452,7 +452,7 @@ ${cleanText}
 - preservedTerms: 本句保留的關鍵英文醫學專有名詞陣列。
 - newKeywords: 本句新出現值得加入詞庫的醫學專有名詞（最多 3 個）。`;
 
-  const { text } = await callGemini({
+  const { text, usedModel } = await callGemini({
     apiKey,
     useServerProxy,
     model,
@@ -478,7 +478,7 @@ ${cleanText}
     }
   });
 
-  return safeParseJson(text);
+  return { ...safeParseJson(text), usedModel };
 }
 
 export async function analyzeSlideWithGemini({
@@ -497,7 +497,7 @@ export async function analyzeSlideWithGemini({
 2. keyPoints：2~4 點台灣醫界慣用繁體中文重點摘要（若為 Kaplan-Meier curve、Forest plot 或數據表，請精確列出試驗組別、mOS/mPFS、HR、95% CI、p-value 等核心數字）。
 3. extractedTerms：投影片上出現的英文藥名、臨床試驗名稱、基因標記或關鍵醫學縮寫（最多 15 個，將自動補入後續語音辨識詞庫）。`;
 
-  const { text } = await callGemini({
+  const { text, usedModel } = await callGemini({
     apiKey,
     useServerProxy,
     model,
@@ -528,7 +528,7 @@ export async function analyzeSlideWithGemini({
     }
   });
 
-  return safeParseJson(text);
+  return { ...safeParseJson(text), usedModel };
 }
 
 export async function generateLectureSummary({
@@ -570,7 +570,7 @@ ${slideLines || '（無投影片）'}
 【聽講醫師個人筆記與重點標記】
 ${noteLines || '（無個人筆記）'}`;
 
-  const { text } = await callGemini({
+  const { text, usedModel } = await callGemini({
     apiKey,
     useServerProxy,
     model,
@@ -608,6 +608,7 @@ ${noteLines || '（無個人筆記）'}`;
 
   return {
     ...safeParseJson(text),
+    modelUsed: usedModel,
     generatedAt: new Date().toISOString()
   };
 }

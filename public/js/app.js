@@ -667,6 +667,7 @@ async function handleLiveFinalTranscript(transcriptText) {
         preservedTerms: result.preservedTerms || [],
         hasAudio: Boolean(base64Wav || existing.hasAudio),
         audioUrl: audioUrl || existing.audioUrl,
+        modelUsed: result.usedModel ? `live + ${result.usedModel}` : 'live',
         pendingAi: false
       },
       newKeywords: result.newKeywords || []
@@ -785,6 +786,7 @@ async function executeLocalAudioGemini({
       preservedTerms: result.preservedTerms || [],
       hasAudio: true,
       audioUrl: audioUrl || existing.audioUrl,
+      modelUsed: result.usedModel || state.model,
       pendingAi: false
     };
 
@@ -1173,6 +1175,7 @@ async function executeLocalSlideGemini({
       keyPoints: vision.keyPoints || [],
       extractedTerms: vision.extractedTerms || [],
       analyzing: false,
+      modelUsed: vision.usedModel || state.model,
       authorDevice: state.deviceLabel
     };
 
@@ -1676,9 +1679,10 @@ function createSegmentCardEl(seg, segNotes) {
       ${segNotes.length ? `<div class="segment-notes-list">${notesMarkup}</div>` : ''}
       ${inlineNoteBoxHtml}
       <div class="segment-footer">
-        <span class="segment-source-meta">
-          ${seg.recordedBy ? `收音來源：${escapeHtml(seg.recordedBy)}` : ''}
-        </span>
+        <div class="segment-source-meta">
+          ${seg.recordedBy ? `<span>收音來源：${escapeHtml(seg.recordedBy)}</span>` : ''}
+          ${seg.modelUsed ? `<span class="segment-model-meta">轉譯模型：${escapeHtml(seg.modelUsed)}</span>` : ''}
+        </div>
         <div class="segment-footer-actions">
           <button type="button" class="btn btn-sm btn-subtle btn-edit-seg" title="編輯修正此段中英文逐字稿">
             ${icon('edit', 'icon-sm')}<span>${isEditing ? '結束編輯' : '編輯'}</span>
@@ -1897,9 +1901,10 @@ function createSlideCardEl(slide) {
         </div>
       </div>
       <div class="segment-footer">
-        <span class="segment-source-meta">
-          ${slide.authorDevice ? `拍攝來源：${escapeHtml(slide.authorDevice)}` : ''}
-        </span>
+        <div class="segment-source-meta">
+          ${slide.authorDevice ? `<span>拍攝來源：${escapeHtml(slide.authorDevice)}</span>` : ''}
+          ${slide.modelUsed ? `<span class="segment-model-meta">解析模型：${escapeHtml(slide.modelUsed)}</span>` : ''}
+        </div>
         <div class="segment-footer-actions">
           <button
             type="button"

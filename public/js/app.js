@@ -2086,6 +2086,11 @@ function renderSummaryPane() {
         ? `<div class="summary-section"><h4>個人筆記與後續待查事項</h4><ul>${actions}</ul></div>`
         : ''
     }
+    ${
+      sum.modelUsed
+        ? `<div class="segment-model-meta" style="margin-top:8px;padding:0 2px;">總結模型：${escapeHtml(sum.modelUsed)}</div>`
+        : ''
+    }
   `;
 }
 
@@ -3116,7 +3121,7 @@ function init() {
       }
     } finally {
       btn.disabled = false;
-      btn.innerHTML = `${icon('sparkle')}<span>由 Gemini 產出結構化晨會總結</span>`;
+      btn.innerHTML = `${icon('sparkle')}<span>由 Gemini 產出結構化會議總結</span>`;
     }
   });
 

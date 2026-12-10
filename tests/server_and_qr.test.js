@@ -433,6 +433,53 @@ test('resolveSessionEndedAt and formatSessionTimeMeta display start-end range an
   assert.equal(crossDay.label, 'Created 12/10 23:30–12/11 00:45');
 });
 
+test('Empty new sessions stay in memory and only appear in session list once content is added', async () => {
+  const { server, wsHub } = createAppServer();
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  const baseHttp = `http://127.0.0.1:${port}`;
+
+  const createRes = await fetch(`${baseHttp}/api/sessions`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ title: '空白不存檔測試場次' })
+  });
+  assert.equal(createRes.status, 201);
+  const { session } = await createRes.json();
+
+  // Before any recording/slide/note, it must NOT clutter GET /api/sessions
+  const listBefore = await (await fetch(`${baseHttp}/api/sessions`)).json();
+  assert.equal(
+    listBefore.sessions.some((s) => s.roomCode === session.roomCode),
+    false
+  );
+
+  // Adding a recorded audio segment persists it and makes it appear in GET /api/sessions
+  const upRes = await fetch(`${baseHttp}/api/sessions/${session.roomCode}/audio`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      segmentId: 'seg_lazy_1',
+      startTimeMs: 0,
+      endTimeMs: 1500,
+      base64Audio: Buffer.alloc(64, 0x00).toString('base64'),
+      englishDraft: 'lazy persist test'
+    })
+  });
+  assert.equal(upRes.status, 200);
+
+  const listAfter = await (await fetch(`${baseHttp}/api/sessions`)).json();
+  assert.equal(
+    listAfter.sessions.some((s) => s.roomCode === session.roomCode),
+    true
+  );
+
+  await fetch(`${baseHttp}/api/sessions/${session.roomCode}`, { method: 'DELETE' });
+  wsHub.closeAll();
+  await new Promise((resolve) => server.close(resolve));
+});
+
+
 
 
 

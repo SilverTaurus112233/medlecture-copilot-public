@@ -117,6 +117,16 @@ export function createDefaultSession(roomCode, overrides = {}) {
   };
 }
 
+export function hasSessionContent(session) {
+  if (!session || typeof session !== 'object') return false;
+  return (
+    (session.segments?.length || 0) > 0 ||
+    (session.slides?.length || 0) > 0 ||
+    (session.notes?.length || 0) > 0 ||
+    Boolean(session.summary)
+  );
+}
+
 export function getOrCreateSession(rawCode, overrides = {}) {
   const code = normalizeRoomCode(rawCode) || generateRoomCode();
   if (memorySessions.has(code)) {
@@ -137,7 +147,7 @@ export function getOrCreateSession(rawCode, overrides = {}) {
   }
   const fresh = createDefaultSession(code, overrides);
   memorySessions.set(code, fresh);
-  persistSession(code);
+  // Keep brand-new empty sessions in memory only until actual content (audio/slides/notes/summary) is added
   return fresh;
 }
 
@@ -165,8 +175,11 @@ export function persistSession(rawCode) {
   const code = normalizeRoomCode(rawCode);
   const session = memorySessions.get(code);
   if (!session) return;
-  session.updatedAt = new Date().toISOString();
   const filePath = getSessionFilePath(code);
+  if (!hasSessionContent(session) && !fs.existsSync(filePath)) {
+    return;
+  }
+  session.updatedAt = new Date().toISOString();
   const serialized = JSON.stringify(session, null, 2);
   fs.writeFileSync(filePath, serialized, 'utf8');
   scheduleSessionUpload(code, serialized);

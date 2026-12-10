@@ -66,6 +66,7 @@ const state = {
   demoRunning: false,
   quotaAlertShown: false,
   lastQuotaError: null,
+  lastMissingAudioError: null,
   peers: [],
   session: {
     roomCode: '',
@@ -851,6 +852,32 @@ async function runDelegatedAudioTranscription({
   }
 }
 
+async function showMissingAudioAlert({
+  context = 'batch',
+  deviceLabel = '',
+  okCount = 0,
+  remainingCount = 0
+} = {}) {
+  const sourceDevice = deviceLabel ? `「${deviceLabel}」` : '當初錄音的那台裝置（例如 iPhone）';
+  const lines = [
+    `本機與雲端伺服器皆找不到此場次的原音檔（此段原音由 ${sourceDevice} 錄製）。`,
+    '',
+    context === 'batch'
+      ? `已立即停止「全部重譯」（已完成 ${okCount} 項 ｜ 尚餘 ${remainingCount} 項），避免繼續空跑。`
+      : '無法在目前裝置重新轉譯此段落。',
+    '',
+    '建議處理方式：',
+    `1. 請回到 ${sourceDevice} 開啟此場次，直接點擊「全部重譯」。`,
+    `2. 或於 ${sourceDevice} 點擊「匯出錄音檔（.mp4）」，系統會自動將本機保存的原音補備份至雲端，之後 iPad 也能直接重譯與回放。`
+  ];
+  await showConfirmDialog({
+    title: '此裝置與雲端皆找不到錄音原音檔',
+    message: lines.join('\n'),
+    confirmText: '我知道了',
+    danger: false
+  });
+}
+
 async function retranslateSegment(segment, { silent = false } = {}) {
   if (!hasDirectGemini()) {
     if (!silent) {
@@ -881,7 +908,13 @@ async function retranslateSegment(segment, { silent = false } = {}) {
       return false;
     }
     if (!base64Wav) {
-      if (!silent) showToast('找不到此段落的原音檔');
+      state.lastMissingAudioError = {
+        segmentId: segment.id,
+        deviceLabel: segment.deviceLabel || ''
+      };
+      if (!silent) {
+        showMissingAudioAlert({ context: 'single', deviceLabel: segment.deviceLabel || '' });
+      }
       return false;
     }
     return await executeLocalAudioGemini({
@@ -895,10 +928,17 @@ async function retranslateSegment(segment, { silent = false } = {}) {
       isManualSingle: !silent
     });
   } catch (err) {
+    const msg = String(err?.message || '');
+    const isMissingAudio = /\b404\b|not found|找不到/i.test(msg);
+    if (isMissingAudio) {
+      state.lastMissingAudioError = {
+        segmentId: segment.id,
+        deviceLabel: segment.deviceLabel || ''
+      };
+    }
     if (!silent) {
-      const msg = String(err?.message || '');
-      if (msg.includes('404')) {
-        showToast('找不到此段落原音檔（此場次可能尚未完成雲端備份，請回原錄音裝置重新轉譯）');
+      if (isMissingAudio) {
+        showMissingAudioAlert({ context: 'single', deviceLabel: segment.deviceLabel || '' });
       } else {
         showToast(`重新轉譯失敗：${msg}`);
       }
@@ -969,12 +1009,15 @@ async function retranslateAllSegments() {
   state.batchRetranslating = true;
   state.batchRetranslateAbort = false;
   state.lastQuotaError = null;
+  state.lastMissingAudioError = null;
   const origHtml = btn ? btn.innerHTML : '';
 
   let okCount = 0;
   let failCount = 0;
+  let consecutiveMissingAudio = 0;
   let switchedRoom = false;
   let quotaHit = null;
+  let missingAudioHit = null;
 
   try {
     for (let i = 0; i < targets.length; i++) {
@@ -987,6 +1030,7 @@ async function retranslateAllSegments() {
         btn.innerHTML = `${icon('loader', 'icon-sm icon-spin')}<span>重譯中 (${i + 1}/${targets.length}) · 停止</span>`;
       }
       state.lastQuotaError = null;
+      state.lastMissingAudioError = null;
       const ok =
         item.kind === 'slide'
           ? await reanalyzeSlide(item.slide, { silent: true })
@@ -995,8 +1039,21 @@ async function retranslateAllSegments() {
         switchedRoom = true;
         break;
       }
-      if (ok) okCount++;
-      else failCount++;
+      if (ok) {
+        okCount++;
+        consecutiveMissingAudio = 0;
+      } else {
+        failCount++;
+        if (state.lastMissingAudioError) {
+          consecutiveMissingAudio++;
+          if (consecutiveMissingAudio >= 2 || targets.length === 1) {
+            missingAudioHit = state.lastMissingAudioError;
+            break;
+          }
+        } else {
+          consecutiveMissingAudio = 0;
+        }
+      }
 
       if (state.lastQuotaError) {
         quotaHit = state.lastQuotaError;
@@ -1008,7 +1065,15 @@ async function retranslateAllSegments() {
       }
     }
 
-    if (quotaHit) {
+    if (missingAudioHit) {
+      const remainingCount = Math.max(0, targets.length - okCount);
+      showMissingAudioAlert({
+        context: 'batch',
+        deviceLabel: missingAudioHit.deviceLabel,
+        okCount,
+        remainingCount
+      });
+    } else if (quotaHit) {
       const remainingCount = Math.max(0, targets.length - okCount);
       showQuotaLimitAlert({ context: 'batch', okCount, remainingCount, err: quotaHit });
     } else if (switchedRoom) {
@@ -1024,6 +1089,7 @@ async function retranslateAllSegments() {
     state.batchRetranslating = false;
     state.batchRetranslateAbort = false;
     state.lastQuotaError = null;
+    state.lastMissingAudioError = null;
     if (btn) btn.innerHTML = origHtml;
   }
 }
@@ -3038,7 +3104,11 @@ function init() {
       syncClient.send({ type: 'SUMMARY_UPDATE', summary });
       renderSummaryPane();
     } catch (err) {
-      showToast(`總結生成失敗：${err.message}`);
+      if (isGeminiQuotaError(err)) {
+        showQuotaLimitAlert({ context: 'single', err });
+      } else {
+        showToast(`總結生成失敗：${err.message}`);
+      }
     } finally {
       btn.disabled = false;
       btn.innerHTML = `${icon('sparkle')}<span>由 Gemini 產出結構化晨會總結</span>`;

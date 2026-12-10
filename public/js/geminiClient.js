@@ -169,6 +169,7 @@ async function callGemini({
   const modelChain = buildModelChain(model, { taskType, allowModelFallback });
 
   let primaryErr = null;
+  let quotaErr = null;
   let lastErr = null;
 
   for (let mIdx = 0; mIdx < modelChain.length; mIdx++) {
@@ -208,6 +209,10 @@ async function callGemini({
             errPayload?.error?.status === 'RESOURCE_EXHAUSTED' ||
             isGeminiQuotaError(errObj);
 
+          if (errObj.isQuotaError && !quotaErr) {
+            quotaErr = errObj;
+          }
+
           // 404 / model restricted -> immediately try next fallback model
           if (res.status === 404 || /deprecated|not found|not supported|no longer available/i.test(msg)) {
             if (!isGemmaOffload && !primaryErr) primaryErr = errObj;
@@ -244,6 +249,7 @@ async function callGemini({
         return { text, usedModel: candidateModel };
       } catch (err) {
         if (!isGemmaOffload && !primaryErr) primaryErr = err;
+        if (isGeminiQuotaError(err) && !quotaErr) quotaErr = err;
         lastErr = err;
         if (attempt === 0 && !isGemmaOffload && /network|fetch/i.test(err.message)) {
           await new Promise((r) => setTimeout(r, 1200));
@@ -258,7 +264,7 @@ async function callGemini({
     }
   }
 
-  throw primaryErr || lastErr || new Error('Gemini API 呼叫失敗');
+  throw quotaErr || primaryErr || lastErr || new Error('Gemini API 呼叫失敗');
 }
 
 export async function verifyGeminiKey({ apiKey, useServerProxy = false, model = DEFAULT_GEMINI_MODEL }) {

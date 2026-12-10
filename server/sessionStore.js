@@ -60,6 +60,33 @@ function getSessionFilePath(roomCode) {
   return path.join(SESSIONS_DIR, `${normalizeRoomCode(roomCode)}.json`);
 }
 
+export function resolveSessionEndedAt(session) {
+  if (!session || typeof session !== 'object') return null;
+  if (typeof session.endedAt === 'string' && session.endedAt && !Number.isNaN(Date.parse(session.endedAt))) {
+    return session.endedAt;
+  }
+  const segs = Array.isArray(session.segments) ? session.segments : [];
+  let latestMs = -1;
+  let latestIso = null;
+  for (const seg of segs) {
+    if (typeof seg?.createdAt === 'string' && seg.createdAt) {
+      const ts = Date.parse(seg.createdAt);
+      if (!Number.isNaN(ts) && ts > latestMs) {
+        latestMs = ts;
+        latestIso = seg.createdAt;
+      }
+    }
+  }
+  if (latestIso) return latestIso;
+  if (session.createdAt && Number(session.elapsedMs) > 0) {
+    const startTs = Date.parse(session.createdAt);
+    if (!Number.isNaN(startTs)) {
+      return new Date(startTs + Number(session.elapsedMs)).toISOString();
+    }
+  }
+  return null;
+}
+
 export function createDefaultSession(roomCode, overrides = {}) {
   const cleanCode = normalizeRoomCode(roomCode) || generateRoomCode();
   const now = new Date().toISOString();
@@ -85,6 +112,7 @@ export function createDefaultSession(roomCode, overrides = {}) {
     slides: [],
     summary: null,
     createdAt: now,
+    endedAt: null,
     updatedAt: now
   };
 }
@@ -98,6 +126,9 @@ export function getOrCreateSession(rawCode, overrides = {}) {
   if (fs.existsSync(filePath)) {
     try {
       const loaded = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+      if (!loaded.endedAt) {
+        loaded.endedAt = resolveSessionEndedAt(loaded);
+      }
       memorySessions.set(code, loaded);
       return loaded;
     } catch (err) {
@@ -118,6 +149,9 @@ export function getSession(rawCode) {
   if (fs.existsSync(filePath)) {
     try {
       const loaded = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+      if (!loaded.endedAt) {
+        loaded.endedAt = resolveSessionEndedAt(loaded);
+      }
       memorySessions.set(code, loaded);
       return loaded;
     } catch {
@@ -749,6 +783,7 @@ export function listRecentSessions() {
         slideCount: data.slides?.length || 0,
         elapsedMs: data.elapsedMs || 0,
         createdAt: data.createdAt,
+        endedAt: resolveSessionEndedAt(data),
         updatedAt: data.updatedAt
       });
     } catch {

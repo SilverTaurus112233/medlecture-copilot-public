@@ -41,6 +41,38 @@ export function formatFullDateTime(iso) {
   return `${yyyy}/${mo}/${day} ${formatWallClock(iso)}`;
 }
 
+export function formatSessionTimeMeta(createdAt, updatedAt, endedAt = null) {
+  const cShort = formatShortDateTime(createdAt);
+  const eShort = formatShortDateTime(endedAt);
+  const uShort = formatShortDateTime(updatedAt);
+  const cFull = formatFullDateTime(createdAt);
+  const eFull = formatFullDateTime(endedAt);
+  const uFull = formatFullDateTime(updatedAt);
+
+  let createdPart = '';
+  if (cShort && eShort && cShort !== eShort) {
+    const sameDay = cShort.slice(0, 5) === eShort.slice(0, 5);
+    createdPart = `Created ${cShort}–${sameDay ? eShort.slice(6) : eShort}`;
+  } else if (cShort) {
+    createdPart = `Created ${cShort}`;
+  }
+
+  let label = '';
+  if (createdPart && uShort && uShort !== cShort && uShort !== eShort) {
+    label = `${createdPart} · Updated ${uShort}`;
+  } else if (createdPart) {
+    label = createdPart;
+  } else if (uShort) {
+    label = `Updated ${uShort}`;
+  }
+
+  const tooltipParts = [];
+  if (cFull) tooltipParts.push(`Created: ${cFull}`);
+  if (eFull && eFull !== cFull) tooltipParts.push(`Ended: ${eFull}`);
+  if (uFull) tooltipParts.push(`Updated: ${uFull}`);
+  return { label, tooltip: tooltipParts.join(' | ') };
+}
+
 function formatCombinedTimestamp(ms, iso) {
   const elapsed = formatTimestamp(ms);
   const wall = formatWallClock(iso);
@@ -61,6 +93,12 @@ export function buildMarkdownReport(session) {
   lines.push('');
   if (session.speaker) lines.push(`- **講者 (Speaker)**：${session.speaker}`);
   lines.push(`- **場次房號**：\`${session.displayCode || session.roomCode}\``);
+  const { label: sessionTimeLabel } = formatSessionTimeMeta(
+    session.createdAt,
+    session.updatedAt,
+    session.endedAt
+  );
+  if (sessionTimeLabel) lines.push(`- **場次時間**：${sessionTimeLabel}`);
   lines.push(`- **匯出時間**：${new Date().toLocaleString('zh-TW')}`);
   if (session.keywords?.length) {
     lines.push(`- **本場關鍵詞庫**：${session.keywords.map((k) => `\`${k}\``).join(', ')}`);

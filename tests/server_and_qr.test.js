@@ -387,6 +387,53 @@ test('buildLiveSetupMessage constructs VERBATIM gemini-3.5-transcribe-live setup
   assert.deepEqual(zhMsg.setup.inputAudioTranscription.languageCodes, ['zh-TW']);
 });
 
+test('resolveSessionEndedAt and formatSessionTimeMeta display start-end range and legacy fallback', async () => {
+  const { resolveSessionEndedAt } = await import('../server/sessionStore.js');
+  const { formatSessionTimeMeta } = await import('../public/js/exporter.js');
+
+  assert.equal(
+    resolveSessionEndedAt({
+      createdAt: '2026-12-10T06:00:00.000Z',
+      endedAt: '2026-12-10T07:12:00.000Z'
+    }),
+    '2026-12-10T07:12:00.000Z'
+  );
+  assert.equal(
+    resolveSessionEndedAt({
+      createdAt: '2026-12-10T06:00:00.000Z',
+      segments: [
+        { id: 'a', createdAt: '2026-12-10T06:05:00.000Z' },
+        { id: 'b', createdAt: '2026-12-10T06:45:00.000Z' }
+      ]
+    }),
+    '2026-12-10T06:45:00.000Z'
+  );
+  assert.equal(
+    resolveSessionEndedAt({
+      createdAt: '2026-12-10T06:00:00.000Z',
+      elapsedMs: 1800000
+    }),
+    '2026-12-10T06:30:00.000Z'
+  );
+
+  // Same-day local timestamps using non-Z local strings so test is timezone-agnostic
+  const sameDay = formatSessionTimeMeta(
+    '2026-12-10T14:00:00',
+    '2026-12-10T21:30:00',
+    '2026-12-10T15:12:00'
+  );
+  assert.equal(sameDay.label, 'Created 12/10 14:00–15:12 · Updated 12/10 21:30');
+  assert.ok(sameDay.tooltip.includes('Ended:'));
+
+  const crossDay = formatSessionTimeMeta(
+    '2026-12-10T23:30:00',
+    '2026-12-11T00:45:00',
+    '2026-12-11T00:45:00'
+  );
+  assert.equal(crossDay.label, 'Created 12/10 23:30–12/11 00:45');
+});
+
+
 
 
 

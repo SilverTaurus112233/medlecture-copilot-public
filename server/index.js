@@ -253,6 +253,11 @@ export function createAppServer() {
           if (typeof patch.isRecording === 'boolean') session.isRecording = patch.isRecording;
           if (patch.activeMicDevice !== undefined) session.activeMicDevice = patch.activeMicDevice;
           if (typeof patch.elapsedMs === 'number') session.elapsedMs = Math.max(0, patch.elapsedMs);
+          if (typeof patch.endedAt === 'string' && patch.endedAt) {
+            session.endedAt = patch.endedAt;
+          } else if (wasRecording && session.isRecording === false) {
+            session.endedAt = new Date().toISOString();
+          }
 
           persistSession(session.roomCode);
           if (wasRecording && session.isRecording === false) {
@@ -272,7 +277,9 @@ export function createAppServer() {
               keywords: session.keywords,
               isRecording: session.isRecording,
               activeMicDevice: session.activeMicDevice,
-              elapsedMs: session.elapsedMs
+              elapsedMs: session.elapsedMs,
+              endedAt: session.endedAt,
+              updatedAt: session.updatedAt
             },
             senderId: client.id
           });

@@ -27,6 +27,7 @@ import {
   formatWallClock,
   formatShortDateTime,
   formatFullDateTime,
+  formatSessionTimeMeta,
   buildMarkdownReport,
   downloadTextFile,
   exportWordDocument
@@ -266,17 +267,21 @@ const audioEngine = new LectureAudioEngine({
       renderInterimBar('');
       return;
     }
+    const endedAt = new Date().toISOString();
     state.session.isRecording = false;
     state.session.activeMicDevice = null;
     state.session.elapsedMs = finalElapsedMs;
+    state.session.endedAt = endedAt;
     updateRecordingControlsUi();
+    renderSessionMetaInputs();
     renderInterimBar('');
     syncClient.send({
       type: 'SESSION_META_UPDATE',
       patch: {
         isRecording: false,
         activeMicDevice: null,
-        elapsedMs: finalElapsedMs
+        elapsedMs: finalElapsedMs,
+        endedAt
       }
     });
   },
@@ -1329,25 +1334,13 @@ function renderInterimBar(text) {
   span.innerHTML = `${icon('mic', 'icon-sm')} <span>即時聽寫：${escapeHtml(text)}</span>`;
 }
 
-function formatSessionTimeMeta(createdAt, updatedAt) {
-  const cShort = formatShortDateTime(createdAt);
-  const uShort = formatShortDateTime(updatedAt);
-  const cFull = formatFullDateTime(createdAt);
-  const uFull = formatFullDateTime(updatedAt);
-
-  let label = '';
-  if (cShort && uShort && cShort !== uShort) {
-    label = `Created ${cShort} · Updated ${uShort}`;
-  } else if (cShort) {
-    label = `Created ${cShort}`;
-  } else if (uShort) {
-    label = `Updated ${uShort}`;
+function resolveClientEndedAt(session) {
+  if (session?.endedAt) return session.endedAt;
+  const segs = Array.isArray(session?.segments) ? session.segments : [];
+  for (let i = segs.length - 1; i >= 0; i--) {
+    if (segs[i]?.createdAt) return segs[i].createdAt;
   }
-
-  const tooltipParts = [];
-  if (cFull) tooltipParts.push(`Created: ${cFull}`);
-  if (uFull) tooltipParts.push(`Updated: ${uFull}`);
-  return { label, tooltip: tooltipParts.join(' | ') };
+  return null;
 }
 
 function renderSessionMetaInputs() {
@@ -1356,7 +1349,11 @@ function renderSessionMetaInputs() {
   }
   const timeMetaEl = el('lectureTimeMeta');
   if (timeMetaEl) {
-    const { label, tooltip } = formatSessionTimeMeta(state.session.createdAt, state.session.updatedAt);
+    const { label, tooltip } = formatSessionTimeMeta(
+      state.session.createdAt,
+      state.session.updatedAt,
+      resolveClientEndedAt(state.session)
+    );
     timeMetaEl.textContent = label;
     timeMetaEl.title = tooltip;
     timeMetaEl.hidden = !label;
@@ -2139,7 +2136,8 @@ async function loadRecentSessionsList() {
       const isCurrent = s.roomCode === state.session.roomCode;
       const { label: sessionTimeLabel, tooltip: sessionTimeTooltip } = formatSessionTimeMeta(
         s.createdAt,
-        s.updatedAt
+        s.updatedAt,
+        s.endedAt
       );
       row.innerHTML = `
         <div style="min-width:0;flex:1;">

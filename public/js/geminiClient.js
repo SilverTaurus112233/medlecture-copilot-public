@@ -5,19 +5,27 @@ export const DEFAULT_GEMINI_MODEL = 'gemini-3.5-flash-lite';
 export const RECOMMENDED_GEMINI_MODELS = [
   {
     id: 'gemini-3.5-flash-lite',
-    label: 'gemini-3.5-flash-lite（推薦首選：極速音訊轉譯、免費與付費版皆開放）'
+    label: 'gemini-3.5-flash-lite（免費 500/天・推薦主力：極速音訊轉譯）'
+  },
+  {
+    id: 'gemini-3.1-flash-lite',
+    label: 'gemini-3.1-flash-lite（免費 500/天・主力備援：額度翻倍接力）'
   },
   {
     id: 'gemini-4-hydrogen',
-    label: 'gemini-4-hydrogen（最新第 4 代通用多模態：免費與付費版皆開放、1M 上下文）'
-  },
-  {
-    id: 'gemini-3.6-flash',
-    label: 'gemini-3.6-flash（進階多模態圖表與複雜推理）'
+    label: 'gemini-4-hydrogen（免費 20/天・第 4 代通用多模態：適合總結／精譯）'
   },
   {
     id: 'gemini-3.8-flash',
-    label: 'gemini-3.8-flash（高階推理 Flash 模型）'
+    label: 'gemini-3.8-flash（免費 20/天・高階推理 Flash）'
+  },
+  {
+    id: 'gemini-3.6-flash',
+    label: 'gemini-3.6-flash（免費 20/天・進階多模態圖表推理）'
+  },
+  {
+    id: 'gemini-3-flash',
+    label: 'gemini-3-flash（免費 20/天・通用備援 Flash）'
   }
 ];
 
@@ -124,7 +132,11 @@ async function callGemini({
         new Set([
           primaryModel,
           'gemini-3.5-flash-lite',
-          'gemini-4-hydrogen'
+          'gemini-3.1-flash-lite',
+          'gemini-4-hydrogen',
+          'gemini-3.8-flash',
+          'gemini-3.6-flash',
+          'gemini-3-flash'
         ])
       )
     : [primaryModel];
@@ -174,10 +186,14 @@ async function callGemini({
             break;
           }
 
-          // 429 / 503 transient overload -> brief backoff or fallback model
+          // 429 / 503: skip immediately to next fallback model on daily RPD exhaustion; brief backoff for transient RPM/503
           if (res.status === 429 || res.status === 503) {
             if (mIdx === 0 && !primaryErr) primaryErr = errObj;
             lastErr = errObj;
+            const hasMoreFallbacks = mIdx < modelChain.length - 1;
+            if (res.status === 429 && hasMoreFallbacks && describeGeminiQuotaError(errObj).limitType === 'RPD') {
+              break;
+            }
             if (attempt === 0) {
               await new Promise((r) => setTimeout(r, 1400));
               continue;

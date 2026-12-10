@@ -114,38 +114,67 @@ function extractNonThoughtText(data) {
     .trim();
 }
 
+const GEMINI_AUDIO_FALLBACKS = [
+  'gemini-3.5-flash-lite',
+  'gemini-3.1-flash-lite',
+  'gemini-4-hydrogen',
+  'gemini-3.8-flash',
+  'gemini-3.6-flash',
+  'gemini-3-flash'
+];
+
+const GEMMA_TEXT_VISION_MODELS = [
+  'gemma-4-26b-a4b-it',
+  'gemma-4-31b-it'
+];
+
+export function buildModelChain(model, { taskType = 'audio', allowModelFallback = true } = {}) {
+  const primaryModel = normalizeGeminiModel(model);
+  if (!allowModelFallback) return [primaryModel];
+  if (taskType === 'text_or_vision') {
+    // Prefer Gemma 4 (14,400 RPD each) to preserve Gemini audio quota; seamlessly fall back to Gemini chain
+    return Array.from(new Set([...GEMMA_TEXT_VISION_MODELS, primaryModel, ...GEMINI_AUDIO_FALLBACKS]));
+  }
+  if (taskType === 'summary') {
+    // Prefer Gemini (250K TPM for long transcripts), fall back to Gemma 4 31B/26B if Gemini quota is exhausted
+    return Array.from(new Set([primaryModel, ...GEMINI_AUDIO_FALLBACKS, 'gemma-4-31b-it', 'gemma-4-26b-a4b-it']));
+  }
+  return Array.from(new Set([primaryModel, ...GEMINI_AUDIO_FALLBACKS]));
+}
+
+function buildRequestBodyForModel(candidateModel, body) {
+  if (!candidateModel.startsWith('gemma-4-')) return body;
+  return {
+    ...body,
+    generationConfig: {
+      ...(body.generationConfig || {}),
+      thinkingConfig: { thinkingLevel: 'MINIMAL' }
+    }
+  };
+}
+
 async function callGemini({
   apiKey = '',
   useServerProxy = false,
   model = DEFAULT_GEMINI_MODEL,
   body,
-  allowModelFallback = true
+  allowModelFallback = true,
+  taskType = 'audio'
 }) {
   const cleanKey = String(apiKey || '').trim();
   if (!cleanKey && !useServerProxy) {
     throw new Error('尚未設定 Google Gemini API Key');
   }
 
-  const primaryModel = normalizeGeminiModel(model);
-  const modelChain = allowModelFallback
-    ? Array.from(
-        new Set([
-          primaryModel,
-          'gemini-3.5-flash-lite',
-          'gemini-3.1-flash-lite',
-          'gemini-4-hydrogen',
-          'gemini-3.8-flash',
-          'gemini-3.6-flash',
-          'gemini-3-flash'
-        ])
-      )
-    : [primaryModel];
+  const modelChain = buildModelChain(model, { taskType, allowModelFallback });
 
   let primaryErr = null;
   let lastErr = null;
 
   for (let mIdx = 0; mIdx < modelChain.length; mIdx++) {
     const candidateModel = modelChain[mIdx];
+    const reqBody = buildRequestBodyForModel(candidateModel, body);
+    const isGemmaOffload = candidateModel.startsWith('gemma-4-') && taskType === 'text_or_vision';
 
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
@@ -154,7 +183,7 @@ async function callGemini({
           res = await fetch('/api/gemini/generate', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ model: candidateModel, payload: body })
+            body: JSON.stringify({ model: candidateModel, payload: reqBody })
           });
         } else {
           const url = `${GEMINI_BASE}/${encodeURIComponent(candidateModel)}:generateContent`;
@@ -164,7 +193,7 @@ async function callGemini({
               'Content-Type': 'application/json',
               'x-goog-api-key': cleanKey
             },
-            body: JSON.stringify(body)
+            body: JSON.stringify(reqBody)
           });
         }
 
@@ -181,16 +210,19 @@ async function callGemini({
 
           // 404 / model restricted -> immediately try next fallback model
           if (res.status === 404 || /deprecated|not found|not supported|no longer available/i.test(msg)) {
-            if (mIdx === 0 && !primaryErr) primaryErr = errObj;
+            if (!isGemmaOffload && !primaryErr) primaryErr = errObj;
             lastErr = errObj;
             break;
           }
 
           // 429 / 503: skip immediately to next fallback model on daily RPD exhaustion; brief backoff for transient RPM/503
           if (res.status === 429 || res.status === 503) {
-            if (mIdx === 0 && !primaryErr) primaryErr = errObj;
+            if (!isGemmaOffload && !primaryErr) primaryErr = errObj;
             lastErr = errObj;
             const hasMoreFallbacks = mIdx < modelChain.length - 1;
+            if (isGemmaOffload && hasMoreFallbacks) {
+              break;
+            }
             if (res.status === 429 && hasMoreFallbacks && describeGeminiQuotaError(errObj).limitType === 'RPD') {
               break;
             }
@@ -211,9 +243,9 @@ async function callGemini({
         }
         return { text, usedModel: candidateModel };
       } catch (err) {
-        if (mIdx === 0 && !primaryErr) primaryErr = err;
+        if (!isGemmaOffload && !primaryErr) primaryErr = err;
         lastErr = err;
-        if (attempt === 0 && /network|fetch/i.test(err.message)) {
+        if (attempt === 0 && !isGemmaOffload && /network|fetch/i.test(err.message)) {
           await new Promise((r) => setTimeout(r, 1200));
           continue;
         }
@@ -270,6 +302,7 @@ ${abstractText || ''}`;
     apiKey,
     useServerProxy,
     model,
+    taskType: 'text_or_vision',
     body: {
       systemInstruction: { parts: [{ text: TAIWAN_MEDICAL_SYSTEM_PROMPT }] },
       contents: [{ role: 'user', parts: [{ text: prompt }] }],
@@ -382,6 +415,7 @@ export async function analyzeSlideWithGemini({
     apiKey,
     useServerProxy,
     model,
+    taskType: 'text_or_vision',
     body: {
       systemInstruction: { parts: [{ text: TAIWAN_MEDICAL_SYSTEM_PROMPT }] },
       contents: [
@@ -454,6 +488,7 @@ ${noteLines || '（無個人筆記）'}`;
     apiKey,
     useServerProxy,
     model,
+    taskType: 'summary',
     body: {
       systemInstruction: { parts: [{ text: TAIWAN_MEDICAL_SYSTEM_PROMPT }] },
       contents: [{ role: 'user', parts: [{ text: prompt }] }],

@@ -343,5 +343,25 @@ test('describeGeminiQuotaError classifies RPD, RPM, TPM, and retry delay accurat
   assert.equal(describeGeminiQuotaError(tpmErr).limitType, 'TPM');
 });
 
+test('buildModelChain offloads text/vision to Gemma 4 and reserves Gemini chain for audio', async () => {
+  const { buildModelChain } = await import('../public/js/geminiClient.js');
+
+  const audioChain = buildModelChain('gemini-3.5-flash-lite', { taskType: 'audio' });
+  assert.equal(audioChain[0], 'gemini-3.5-flash-lite');
+  assert.equal(audioChain[1], 'gemini-3.1-flash-lite');
+  assert.equal(audioChain.includes('gemma-4-26b-a4b-it'), false);
+
+  const visionChain = buildModelChain('gemini-3.5-flash-lite', { taskType: 'text_or_vision' });
+  assert.equal(visionChain[0], 'gemma-4-26b-a4b-it');
+  assert.equal(visionChain[1], 'gemma-4-31b-it');
+  assert.equal(visionChain[2], 'gemini-3.5-flash-lite');
+
+  const summaryChain = buildModelChain('gemini-3.5-flash-lite', { taskType: 'summary' });
+  assert.equal(summaryChain[0], 'gemini-3.5-flash-lite');
+  assert.equal(summaryChain[summaryChain.length - 2], 'gemma-4-31b-it');
+  assert.equal(summaryChain[summaryChain.length - 1], 'gemma-4-26b-a4b-it');
+});
+
+
 
 
